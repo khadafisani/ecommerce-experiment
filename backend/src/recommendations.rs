@@ -1,8 +1,4 @@
-#[cfg(test)]
-mod benchmark;
-mod cache;
-
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{collections::HashMap, net::SocketAddr, time::Duration};
 
 use axum::{
     extract::{ConnectInfo, DefaultBodyLimit, State},
@@ -11,34 +7,39 @@ use axum::{
     routing::post,
 };
 use jsonwebtoken::{DecodingKey, EncodingKey, Header, Validation};
+use qdrant_client::qdrant::{
+    Condition, Direction, Filter, GetPointsBuilder, OrderByBuilder, PointId, Query,
+    QueryPointsBuilder, Range, RecommendInput, RecommendStrategy, VectorInput, vector_output,
+};
 use serde::{Deserialize, Serialize};
 use sqlx::QueryBuilder;
 use time::OffsetDateTime;
 
 use crate::{
-    App, Error, HeaderMap, Json, MySql, Result, Router, Transaction, Value, auth::User, json, ok,
-    setting,
+    App, Error, HeaderMap, Json, MySql, Result, Router, Transaction, Value, auth::User, embeddings,
+    json, ok, setting,
 };
 
 const DAY: i64 = 86_400;
 const CANDIDATES: usize = 96;
 const EXPLORE_PAGE: usize = 20;
-const TTL: Duration = Duration::from_secs(60);
+const RECENT_PURCHASE_DAYS: i32 = 30;
+const EXPLORE_TIER: usize = CANDIDATES / 2;
 
 #[derive(Clone)]
 pub struct Recommendations {
-    cache: Option<Arc<cache::Cache>>,
+    enabled: bool,
 }
 
 impl Recommendations {
     pub fn new() -> Self {
-        let cache = (setting("RECOMMENDATIONS_ENABLED", "false") == "true")
-            .then(|| Arc::new(cache::Cache::default()));
-        Self { cache }
+        Self {
+            enabled: setting("RECOMMENDATIONS_ENABLED", "false") == "true",
+        }
     }
 
     pub fn enabled(&self) -> bool {
-        self.cache.is_some()
+        self.enabled
     }
 }
 
@@ -189,13 +190,22 @@ async fn recommendations(
         return Err(Error::bad("Invalid recommendation filters"));
     }
     let user = User::optional(&headers, &app).await?;
-    let ranking = candidate_ids(&app, user.as_ref(), input.filters.clone(), input.signals).await;
+    let excluded = recent_purchases(&app, user.as_ref()).await?;
+    let ranking = candidate_ids(
+        &app,
+        user.as_ref(),
+        &input.filters,
+        input.signals,
+        &excluded,
+    )
+    .await;
     let mut items = ranked_cards(&app.db, &input.filters, &ranking, limit).await?;
     if items.len() < limit {
-        let seen: Vec<_> = items
+        let mut seen: Vec<_> = items
             .iter()
             .filter_map(|card| card["id"].as_i64())
             .collect();
+        seen.extend_from_slice(&excluded);
         items.extend(live_cards(&app.db, &input.filters, None, &seen, limit - items.len()).await?);
     }
     if matches!(input.filters.sort, Sort::PriceAsc | Sort::PriceDesc) {
@@ -216,43 +226,295 @@ async fn recommendations(
 async fn candidate_ids(
     app: &App,
     user: Option<&User>,
-    filters: Filters,
+    filters: &Filters,
     mut signals: Vec<Signal>,
+    excluded: &[i64],
 ) -> Vec<i64> {
-    let Some(cache) = &app.recommendations.cache else {
-        return Vec::new();
+    let limit = if matches!(filters.sort, Sort::Explore) {
+        EXPLORE_TIER
+    } else {
+        CANDIDATES
     };
-    let now = OffsetDateTime::now_utc().unix_timestamp();
     if user.is_some_and(|user| !user.is_guest()) {
         signals.clear();
     } else {
-        normalize_guest_signals(&mut signals, now);
+        normalize_guest_signals(&mut signals, OffsetDateTime::now_utc().unix_timestamp());
     }
     let ranked = async {
+        if matches!(
+            filters.sort,
+            Sort::Newest | Sort::PriceAsc | Sort::PriceDesc
+        ) {
+            return ordered_candidates(app, filters, excluded, limit).await;
+        }
         let profile = fetch_profile(app, user, signals).await?;
-        // A new view must produce a new ranking key even when another pod handled it.
-        let key = crate::auth::digest(&serde_json::to_string(&(
-            user.map(|user| user.id),
-            &filters,
-            &profile,
-        ))?);
-        let anchors = cache::read_products(
-            &app.db,
-            profile
-                .iter()
-                .map(|signal| signal.product_id)
-                .chain(filters.product_id)
-                .collect(),
-        )
-        .await?;
-        cache.rank(key, filters, profile, now, anchors).await
+        let (positive, negative) = examples(app, filters.product_id, profile, excluded).await?;
+        if positive.is_empty() {
+            return Ok(Vec::new());
+        }
+        let request = QueryPointsBuilder::new(&app.search.products)
+            .query(Query::new_recommend(RecommendInput {
+                strategy: Some(RecommendStrategy::BestScore as i32),
+                positive,
+                negative,
+            }))
+            .using(embeddings::MODEL)
+            .filter(product_filter(filters, excluded))
+            .limit(limit as u64);
+        qdrant_ids(app, request).await
     };
-    ranked
-        .await
-        .inspect_err(|error| tracing::warn!(%error, "recommendation ranking unavailable"))
-        .ok()
-        .flatten()
-        .unwrap_or_default()
+    let mut ids = match tokio::time::timeout(Duration::from_secs(2), ranked).await {
+        Ok(Ok(ids)) => ids,
+        Ok(Err(error)) => {
+            tracing::debug!(%error, "Qdrant recommendations unavailable");
+            Vec::new()
+        }
+        Err(_) => {
+            tracing::debug!("Qdrant recommendations timed out");
+            Vec::new()
+        }
+    };
+    if ids.len() < CANDIDATES && matches!(filters.sort, Sort::Relevance | Sort::Explore) {
+        let explore = matches!(filters.sort, Sort::Explore);
+        let leaderboard = fallback_leaderboard(app, explore).await.unwrap_or_default();
+        for id in leaderboard {
+            if !excluded.contains(&id) && !ids.contains(&id) && filters.product_id != Some(id) {
+                ids.push(id);
+            }
+            if ids.len() >= CANDIDATES {
+                break;
+            }
+        }
+    }
+    ids
+}
+
+pub(super) async fn recent_purchases(app: &App, user: Option<&User>) -> Result<Vec<i64>> {
+    let Some(user) = user else {
+        return Ok(Vec::new());
+    };
+    Ok(sqlx::query_scalar(
+        "SELECT DISTINCT l.product_id FROM checkouts c JOIN orders o ON o.checkout_id=c.id
+         JOIN order_lines l ON l.order_id=o.id
+         WHERE c.user_id=? AND c.created_at>=UTC_TIMESTAMP()-INTERVAL ? DAY
+           AND c.payment<>'cancelled' AND o.status NOT IN ('rejected','cancelled')
+         ORDER BY l.product_id",
+    )
+    .bind(user.id)
+    .bind(RECENT_PURCHASE_DAYS)
+    .fetch_all(&app.db)
+    .await?)
+}
+
+fn product_filter(filters: &Filters, excluded: &[i64]) -> Filter {
+    let mut must = vec![Condition::range(
+        "stock_price",
+        Range {
+            gte: Some(filters.min_price.unwrap_or(0) as f64),
+            lte: filters.max_price.map(|price| price as f64),
+            ..Default::default()
+        },
+    )];
+    for (field, id) in [
+        ("category_id", filters.category_id),
+        ("shop_id", filters.shop_id),
+    ] {
+        if let Some(id) = id {
+            must.push(Condition::matches(field, id));
+        }
+    }
+    let denied: Vec<_> = excluded
+        .iter()
+        .copied()
+        .chain(filters.product_id)
+        .map(point_id)
+        .collect();
+    let must_not = if denied.is_empty() {
+        Vec::new()
+    } else {
+        vec![Condition::has_id(denied)]
+    };
+    Filter {
+        must,
+        must_not,
+        ..Default::default()
+    }
+}
+
+fn point_id(id: i64) -> PointId {
+    (id as u64).into()
+}
+
+async fn qdrant_ids(app: &App, request: QueryPointsBuilder) -> anyhow::Result<Vec<i64>> {
+    let hits = app.search.qdrant.query(request).await?.result;
+    Ok(hits
+        .into_iter()
+        .filter_map(|hit| crate::search::qdrant_index::numeric_id(hit.id))
+        .collect())
+}
+
+async fn ordered_candidates(
+    app: &App,
+    filters: &Filters,
+    excluded: &[i64],
+    limit: usize,
+) -> anyhow::Result<Vec<i64>> {
+    let order = match filters.sort {
+        Sort::PriceAsc => OrderByBuilder::new("stock_price").direction(Direction::Asc as i32),
+        Sort::PriceDesc => OrderByBuilder::new("stock_price").direction(Direction::Desc as i32),
+        _ => OrderByBuilder::new("id").direction(Direction::Desc as i32),
+    };
+    qdrant_ids(
+        app,
+        QueryPointsBuilder::new(&app.search.products)
+            .query(Query::new_order_by(order))
+            .filter(product_filter(filters, excluded))
+            .limit(limit as u64),
+    )
+    .await
+}
+
+async fn examples(
+    app: &App,
+    context: Option<i64>,
+    mut profile: Vec<Signal>,
+    excluded: &[i64],
+) -> anyhow::Result<(Vec<VectorInput>, Vec<VectorInput>)> {
+    profile.sort_unstable_by_key(|signal| {
+        std::cmp::Reverse((signal.at, signal.kind, signal.product_id))
+    });
+    let mut recent = Vec::new();
+    for signal in &profile {
+        if signal.kind == SignalKind::Checkout
+            && excluded.contains(&signal.product_id)
+            && !recent.contains(&signal.product_id)
+        {
+            recent.push(signal.product_id);
+            if recent.len() == 8 {
+                break;
+            }
+        }
+    }
+    let mut anchors = Vec::new();
+    if let Some(context) = context.filter(|id| !excluded.contains(id)) {
+        anchors.push(context);
+    }
+    for id in recent.iter().take(5) {
+        match co_purchases(app, *id).await {
+            Ok(ids) => {
+                for id in ids {
+                    if !excluded.contains(&id) && !anchors.contains(&id) {
+                        anchors.push(id);
+                    }
+                }
+            }
+            Err(error) => tracing::debug!(%error, "co-purchase history unavailable"),
+        }
+    }
+    for signal in profile {
+        if !excluded.contains(&signal.product_id) && !anchors.contains(&signal.product_id) {
+            anchors.push(signal.product_id);
+        }
+        if anchors.len() >= 24 {
+            break;
+        }
+    }
+    anchors.truncate(24);
+    if anchors.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let ids = anchors
+        .iter()
+        .chain(&recent)
+        .copied()
+        .map(point_id)
+        .collect::<Vec<_>>();
+    let points = app
+        .search
+        .qdrant
+        .get_points(GetPointsBuilder::new(&app.search.products, ids).with_vectors(true))
+        .await?
+        .result;
+    let mut vectors: HashMap<_, _> = points
+        .into_iter()
+        .filter_map(|point| {
+            let id = crate::search::qdrant_index::numeric_id(point.id)?;
+            match point.vectors?.get_vector_by_name(embeddings::MODEL)? {
+                vector_output::Vector::Dense(vector) if embeddings::valid_vector(&vector.data) => {
+                    Some((id, VectorInput::new_dense(vector.data)))
+                }
+                _ => None,
+            }
+        })
+        .collect();
+    let positive = anchors
+        .into_iter()
+        .filter_map(|id| vectors.remove(&id))
+        .take(12)
+        .collect();
+    let negative = recent
+        .into_iter()
+        .filter_map(|id| vectors.remove(&id))
+        .collect();
+    Ok((positive, negative))
+}
+
+async fn co_purchases(app: &App, product: i64) -> anyhow::Result<Vec<i64>> {
+    let key = format!("co-purchases:{product}");
+    if let Some(cached) = app.search.cached(&key).await {
+        return Ok(cached);
+    }
+    let ids = sqlx::query_scalar(
+        "WITH recent AS (
+            SELECT c.id FROM order_lines a JOIN orders ao ON ao.id=a.order_id
+            JOIN checkouts c ON c.id=ao.checkout_id
+            WHERE a.product_id=? AND c.payment='paid'
+              AND c.created_at>=UTC_TIMESTAMP()-INTERVAL 90 DAY
+              AND ao.status NOT IN ('rejected','cancelled')
+            GROUP BY c.id,c.created_at ORDER BY c.created_at DESC,c.id DESC LIMIT 200
+         )
+         SELECT l.product_id FROM recent r JOIN orders o ON o.checkout_id=r.id
+         JOIN order_lines l ON l.order_id=o.id JOIN products p ON p.id=l.product_id
+         JOIN shops s ON s.id=p.shop_id
+         WHERE l.product_id<>? AND p.status='active' AND NOT s.suspended
+           AND o.status NOT IN ('rejected','cancelled')
+         GROUP BY l.product_id HAVING COUNT(DISTINCT r.id)>=2
+         ORDER BY COUNT(DISTINCT r.id) DESC,l.product_id DESC LIMIT 8",
+    )
+    .bind(product)
+    .bind(product)
+    .fetch_all(&app.db)
+    .await?;
+    app.search.cache(&key, &ids).await;
+    Ok(ids)
+}
+
+async fn fallback_leaderboard(app: &App, explore: bool) -> anyhow::Result<Vec<i64>> {
+    let key = if explore { "trending" } else { "popular" };
+    if let Some(cached) = app.search.cached(key).await {
+        return Ok(cached);
+    }
+    let sql = if explore {
+        "SELECT product_id FROM (
+            SELECT product_id,COUNT(*) AS views FROM recommendation_signals
+            WHERE kind='view' AND seen_at>=UTC_TIMESTAMP()-INTERVAL 7 DAY GROUP BY product_id
+            UNION ALL
+            SELECT product_id,SUM(views) FROM recommendation_guest_views
+            WHERE view_hour>=UTC_TIMESTAMP()-INTERVAL 7 DAY GROUP BY product_id
+         ) activity GROUP BY product_id ORDER BY SUM(views) DESC,product_id DESC LIMIT ?"
+    } else {
+        "SELECT l.product_id FROM checkouts c JOIN orders o ON o.checkout_id=c.id
+            JOIN order_lines l ON l.order_id=o.id
+         WHERE c.payment='paid' AND c.created_at>=UTC_TIMESTAMP()-INTERVAL 30 DAY
+           AND o.status NOT IN ('rejected','cancelled')
+         GROUP BY l.product_id ORDER BY COUNT(DISTINCT c.id) DESC,l.product_id DESC LIMIT ?"
+    };
+    let ids = sqlx::query_scalar(sql)
+        .bind(if explore { EXPLORE_TIER } else { CANDIDATES } as u32)
+        .fetch_all(&app.db)
+        .await?;
+    app.search.cache(key, &ids).await;
+    Ok(ids)
 }
 
 #[derive(Deserialize)]
@@ -292,6 +554,7 @@ async fn explore(
     }
     let user = User::optional(&headers, &app).await?;
     let viewer = user.as_ref().map(|user| user.id);
+    let excluded = recent_purchases(&app, user.as_ref()).await?;
     let filters = Filters {
         sort: Sort::Explore,
         ..Filters::default()
@@ -313,11 +576,12 @@ async fn explore(
             kind: "explore".into(),
             viewer,
             exp: OffsetDateTime::now_utc().unix_timestamp() + DAY,
-            pending: candidate_ids(&app, user.as_ref(), filters.clone(), input.signals).await,
+            pending: candidate_ids(&app, user.as_ref(), &filters, input.signals, &excluded).await,
             shown: Vec::new(),
             before: None,
         }
     };
+    cursor.pending.retain(|id| !excluded.contains(id));
     let mut items = Vec::new();
     while items.len() < EXPLORE_PAGE && !cursor.pending.is_empty() {
         let take = (EXPLORE_PAGE - items.len()).min(cursor.pending.len());
@@ -331,13 +595,10 @@ async fn explore(
     let mut more = true;
     if cursor.pending.is_empty() {
         let remaining = EXPLORE_PAGE - items.len();
-        let mut tail = crate::catalog::explore_tail(
-            &app.db,
-            cursor.before,
-            &cursor.shown,
-            (remaining + 1) as u32,
-        )
-        .await?;
+        let excluded: Vec<_> = cursor.shown.iter().chain(&excluded).copied().collect();
+        let mut tail =
+            crate::catalog::explore_tail(&app.db, cursor.before, &excluded, (remaining + 1) as u32)
+                .await?;
         more = tail.len() > remaining;
         tail.truncate(remaining);
         if let Some(last) = tail.last() {
@@ -408,7 +669,7 @@ async fn fetch_profile(
     };
     let days = if user.is_guest() { 30_i32 } else { 90_i32 };
     let orders: Vec<(i64, i64)> = sqlx::query_as(
-        "SELECT l.product_id,CAST(UNIX_TIMESTAMP(c.created_at) AS SIGNED)
+        "SELECT l.product_id,TIMESTAMPDIFF(SECOND,'1970-01-01 00:00:00',c.created_at)
          FROM checkouts c JOIN orders o ON o.checkout_id=c.id JOIN order_lines l ON l.order_id=o.id
          WHERE c.user_id=? AND c.created_at>=UTC_TIMESTAMP()-INTERVAL ? DAY
            AND c.payment<>'cancelled' AND o.status NOT IN ('rejected','cancelled')
@@ -516,45 +777,6 @@ async fn live_cards(
     });
     query.push(" LIMIT ").push_bind(limit as u32);
     crate::catalog::decode_rows(query.build_query_scalar().fetch_all(db).await?)
-}
-
-pub async fn refresh_worker(app: App) {
-    let Some(cache) = &app.recommendations.cache else {
-        return;
-    };
-    loop {
-        let started = std::time::Instant::now();
-        let result = match tokio::time::timeout(
-            Duration::from_secs(15),
-            cache::read_catalog(&app.db),
-        )
-        .await
-        {
-            Ok(Ok(rows)) => {
-                let candidates = rows.len();
-                let result = cache.refresh(rows, started).await;
-                if result.is_ok() {
-                    tracing::debug!(candidates, elapsed = ?started.elapsed(), "recommendation candidates refreshed");
-                }
-                result
-            }
-            Ok(Err(error)) => Err(error),
-            Err(error) => {
-                Err(anyhow::Error::new(error).context("reading recommendation candidates"))
-            }
-        };
-        match result {
-            Ok(()) => {
-                let jitter = u64::from(uuid::Uuid::new_v4().as_bytes()[0]) % 4;
-                tokio::time::sleep_until((started + TTL - Duration::from_secs(jitter + 1)).into())
-                    .await;
-            }
-            Err(error) => {
-                tracing::warn!(%error, "recommendation refresh failed");
-                tokio::time::sleep(Duration::from_secs(5)).await;
-            }
-        }
-    }
 }
 
 #[cfg(test)]

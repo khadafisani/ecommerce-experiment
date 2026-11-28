@@ -128,7 +128,7 @@ pub(super) async fn run(db: &MySqlPool, search: &Search, options: Options) -> an
 
     tracing::info!(
         imported = progress.imported,
-        "Amazon products committed; syncing Meilisearch"
+        "Amazon products committed; syncing Qdrant and Redis"
     );
     search::sync_bulk(db, search).await?;
     tracing::info!(

@@ -1,0 +1,197 @@
+use std::time::Duration;
+
+use qdrant_client::{
+    Payload, Qdrant,
+    qdrant::{
+        Condition, CreateCollectionBuilder, CreateFieldIndexCollectionBuilder, DeletePointsBuilder,
+        Distance, FieldType, Filter, Fusion, PointId, PointStruct, PrefetchQueryBuilder, Query,
+        QueryPointsBuilder, ScoredPoint, TextIndexParams, TextQuery, TextScoringParams,
+        TextScoringType, TokenizerType, UpsertPointsBuilder, VectorParamsBuilder,
+        VectorsConfigBuilder, point_id::PointIdOptions,
+    },
+};
+
+use crate::{Value, embeddings, setting};
+
+pub(super) const TEXT: &str = "search_text";
+
+pub(super) fn connect() -> anyhow::Result<Qdrant> {
+    Ok(
+        Qdrant::from_url(&setting("QDRANT_GRPC_URL", "http://127.0.0.1:6334"))
+            .api_key(
+                std::env::var("QDRANT_API_KEY")
+                    .ok()
+                    .filter(|key| !key.is_empty()),
+            )
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(15))
+            .build()?,
+    )
+}
+
+pub(super) async fn ensure(
+    client: &Qdrant,
+    collection: &str,
+    exists: bool,
+    vectors: bool,
+    text_fields: &[&str],
+    integer_fields: &[&str],
+) -> anyhow::Result<()> {
+    if !exists {
+        let mut request = CreateCollectionBuilder::new(collection);
+        if vectors {
+            let mut config = VectorsConfigBuilder::default();
+            config.add_named_vector_params(
+                embeddings::MODEL,
+                VectorParamsBuilder::new(embeddings::DIMENSIONS as u64, Distance::Cosine),
+            );
+            request = request.vectors_config(config);
+        }
+        client.create_collection(request).await?;
+    }
+    let info = client
+        .collection_info(collection)
+        .await?
+        .result
+        .ok_or_else(|| anyhow::anyhow!("Qdrant collection information missing for {collection}"))?;
+    for &field in text_fields {
+        if info.payload_schema.get(field).is_some_and(|field| field.params.as_ref()
+            .and_then(|params| params.index_params.as_ref())
+            .is_some_and(|params| matches!(params, qdrant_client::qdrant::payload_index_params::IndexParams::TextIndexParams(text) if text.scoring.is_some())))
+        {
+            continue;
+        }
+        client
+            .create_field_index(
+                CreateFieldIndexCollectionBuilder::new(collection, field, FieldType::Text)
+                    .field_index_params(TextIndexParams {
+                        tokenizer: TokenizerType::Word as i32,
+                        lowercase: Some(true),
+                        scoring: Some(TextScoringParams {
+                            r#type: TextScoringType::Bm25 as i32,
+                        }),
+                        ..Default::default()
+                    })
+                    .wait(true),
+            )
+            .await?;
+    }
+    for &field in integer_fields {
+        if !info.payload_schema.contains_key(field) {
+            client
+                .create_field_index(
+                    CreateFieldIndexCollectionBuilder::new(collection, field, FieldType::Integer)
+                        .wait(true),
+                )
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn point(
+    id: PointId,
+    payload: Value,
+    embedding: Option<Vec<f32>>,
+) -> anyhow::Result<PointStruct> {
+    let payload = Payload::try_from(payload)?;
+    let vectors = embedding
+        .filter(|vector| embeddings::valid_vector(vector))
+        .map(|vector| std::collections::HashMap::from([(embeddings::MODEL.to_owned(), vector)]))
+        .unwrap_or_default();
+    Ok(PointStruct::new(id, vectors, payload))
+}
+
+pub(super) async fn publish(
+    client: &Qdrant,
+    collection: &str,
+    points: Vec<PointStruct>,
+    removed: Vec<PointId>,
+) -> anyhow::Result<()> {
+    // Separate batches keep vector uploads within the gRPC message limit.
+    const MAX_POINTS_PER_REQUEST: usize = 512;
+    let mut writes = tokio::task::JoinSet::new();
+    let mut points = points.into_iter();
+    while points.len() > 0 {
+        let batch: Vec<_> = points.by_ref().take(MAX_POINTS_PER_REQUEST).collect();
+        let request = UpsertPointsBuilder::new(collection, batch).wait(true);
+        let client = client.clone();
+        writes.spawn(async move { client.upsert_points(request).await });
+    }
+    while let Some(result) = writes.join_next().await {
+        result??;
+    }
+    if !removed.is_empty() {
+        client
+            .delete_points(
+                DeletePointsBuilder::new(collection)
+                    .points(removed)
+                    .wait(true),
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+pub(crate) fn numeric_id(id: Option<PointId>) -> Option<i64> {
+    match id?.point_id_options? {
+        PointIdOptions::Num(id) => i64::try_from(id).ok(),
+        PointIdOptions::Uuid(_) => None,
+    }
+}
+
+fn text_query(query: &str) -> Query {
+    Query::new_text(TextQuery {
+        query: query.into(),
+        scoring: None,
+    })
+}
+
+pub(super) async fn lexical(
+    client: &Qdrant,
+    collection: &str,
+    field: &str,
+    query: &str,
+    limit: usize,
+    all_terms: bool,
+    payload: bool,
+) -> anyhow::Result<Vec<ScoredPoint>> {
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut request = QueryPointsBuilder::new(collection)
+        .query(text_query(query))
+        .using(field)
+        .limit(limit as u64)
+        .with_payload(payload);
+    if all_terms {
+        request = request.filter(Filter::must([Condition::matches_text(field, query)]));
+    }
+    Ok(client.query(request).await?.result)
+}
+
+pub(super) async fn hybrid(
+    client: &Qdrant,
+    collection: &str,
+    query: &str,
+    vector: Vec<f32>,
+) -> anyhow::Result<Vec<ScoredPoint>> {
+    let request = QueryPointsBuilder::new(collection)
+        .prefetch(vec![
+            PrefetchQueryBuilder::default()
+                .query(text_query(query))
+                .using(TEXT)
+                .limit(32u64)
+                .build(),
+            PrefetchQueryBuilder::default()
+                .query(Query::new_nearest(vector))
+                .using(embeddings::MODEL)
+                .score_threshold(0.75_f32)
+                .limit(32u64)
+                .build(),
+        ])
+        .query(Query::new_fusion(Fusion::Rrf))
+        .with_payload(true)
+        .limit(12u64);
+    Ok(client.query(request).await?.result)
+}

@@ -1,36 +1,65 @@
 use std::{collections::HashMap, time::Duration};
 
-use meilisearch_sdk::{
-    errors::Error as MeiliError,
-    indexes::Index,
-    search::{MatchingStrategies, Selectors},
-    settings::{Embedder, EmbedderSource, Settings},
-};
-use serde::Deserialize;
+use qdrant_client::qdrant::ScoredPoint;
 use sqlx::{Connection, MySql, MySqlConnection, MySqlPool, QueryBuilder};
 
 use super::{
-    DOCUMENT_TASK_TIMEOUT, Search,
+    Search,
     extractor::{Entities, Extractor, Task},
-    keywords, wait_for_task_with_timeout,
+    keywords, qdrant_index,
 };
 use crate::{Value, embeddings, json};
 
-pub(super) const INDEX: &str = "tosca_market_canonical_products_v1";
 const BATCH_SIZE: usize = 32;
 const CATALOG_EXTRACTION_VERSION: &str = "gliner25-v1";
 
-pub(super) fn settings() -> Settings {
-    Settings::new()
-        .with_searchable_attributes(["name", "brand", "options", "category"])
-        .with_embedders(HashMap::from([(
-            embeddings::MODEL,
-            Embedder {
-                source: EmbedderSource::UserProvided,
-                dimensions: Some(embeddings::DIMENSIONS),
-                ..Default::default()
-            },
-        )]))
+async fn try_lock(conn: &mut MySqlConnection) -> anyhow::Result<bool> {
+    let locked: Option<i32> =
+        sqlx::query_scalar("SELECT GET_LOCK(CONCAT('tosca-keywords-', MD5(DATABASE())),0)")
+            .fetch_one(conn)
+            .await?;
+    Ok(locked == Some(1))
+}
+
+async fn ensure(conn: &mut MySqlConnection, search: &Search) -> anyhow::Result<()> {
+    let exists = search.qdrant.collection_exists(&search.canonical).await?;
+    if !exists {
+        sqlx::query("UPDATE search_canonical_products SET dirty=TRUE")
+            .execute(&mut *conn)
+            .await?;
+    }
+    qdrant_index::ensure(
+        &search.qdrant,
+        &search.canonical,
+        exists,
+        true,
+        &[qdrant_index::TEXT],
+        &[],
+    )
+    .await?;
+    if !search.redis.ready("keywords").await? {
+        sqlx::query("UPDATE search_keyword_terms SET dirty=TRUE")
+            .execute(&mut *conn)
+            .await?;
+        search.redis.publish("keywords", &[]).await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn prepare(db: &MySqlPool, search: &Search) -> anyhow::Result<()> {
+    let mut conn = MySqlConnection::connect_with(&db.connect_options()).await?;
+    if try_lock(&mut conn).await? {
+        ensure(&mut conn, search).await?;
+        loop {
+            let keywords = keywords::publish(&mut conn, search).await?;
+            let products = publish(&mut conn, search).await?;
+            if !keywords && !products {
+                break;
+            }
+        }
+    }
+    conn.close().await?;
+    Ok(())
 }
 
 pub(super) async fn worker(db: MySqlPool, search: Search) {
@@ -51,11 +80,7 @@ pub(super) async fn worker(db: MySqlPool, search: Search) {
 
 async fn session(db: &MySqlPool, search: &Search, extractor: &mut Extractor) -> anyhow::Result<()> {
     let mut conn = MySqlConnection::connect_with(&db.connect_options()).await?;
-    let locked: Option<i32> =
-        sqlx::query_scalar("SELECT GET_LOCK(CONCAT('tosca-keywords-', MD5(DATABASE())),0)")
-            .fetch_one(&mut conn)
-            .await?;
-    if locked != Some(1) {
+    if !try_lock(&mut conn).await? {
         return Ok(());
     }
     let mut catalog_cache = HashMap::new();
@@ -65,16 +90,7 @@ async fn session(db: &MySqlPool, search: &Search, extractor: &mut Extractor) -> 
     loop {
         let now = tokio::time::Instant::now();
         if last_check.is_none_or(|last| now - last >= Duration::from_secs(30)) {
-            if keywords::ensure_index(search, &search.keywords, keywords::settings()).await? {
-                sqlx::query("UPDATE search_keyword_terms SET dirty=TRUE")
-                    .execute(&mut conn)
-                    .await?;
-            }
-            if keywords::ensure_index(search, &search.canonical, settings()).await? {
-                sqlx::query("UPDATE search_canonical_products SET dirty=TRUE")
-                    .execute(&mut conn)
-                    .await?;
-            }
+            ensure(&mut conn, search).await?;
             last_check = Some(now);
         }
         if last_cleanup.is_none_or(|last| now - last >= Duration::from_secs(30)) {
@@ -605,27 +621,33 @@ async fn acknowledge(conn: &mut MySqlConnection, id: i64, revision: u64) -> anyh
 
 async fn embed_pending(conn: &mut MySqlConnection, search: &Search) -> anyhow::Result<bool> {
     let records: Vec<(String, String)> = sqlx::query_as(
-        "SELECT c.id, CONCAT('passage: ',k.phrase,' | ',c.brand,' | ',c.category,' | ',
-             COALESCE((SELECT LEFT(p.description,400) FROM search_catalog_sources s
-                 JOIN products p ON p.id=s.product_id
-                 WHERE s.canonical_id=c.id AND s.variant_id=0 ORDER BY s.product_id LIMIT 1),''))
-         FROM search_canonical_products c JOIN search_keyword_terms k ON k.id=c.keyword_id
-         WHERE NOT c.embedded AND EXISTS (SELECT 1 FROM search_catalog_sources s WHERE s.canonical_id=c.id AND s.variant_id=0)
-         ORDER BY c.id LIMIT 8",
-    ).fetch_all(&mut *conn).await?;
+        "SELECT c.id,t.passage
+         FROM search_canonical_products c JOIN search_canonical_embedding_text t ON t.id=c.id
+         WHERE NOT c.embedded ORDER BY c.id LIMIT 8",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
     if records.is_empty() {
         return Ok(false);
     }
-    let (keys, texts): (Vec<_>, Vec<_>) = records.into_iter().unzip();
+    let texts = records.iter().map(|(_, text)| text.clone()).collect();
     let Some(vectors) = search.embedder.background_batch(texts).await? else {
         return Ok(false);
     };
-    for (key, vector) in keys.into_iter().zip(vectors) {
+    for ((key, text), vector) in records.into_iter().zip(vectors) {
+        anyhow::ensure!(
+            embeddings::valid_vector(&vector),
+            "invalid canonical embedding"
+        );
         sqlx::query(
-            "UPDATE search_canonical_products SET embedding=?,embedded=TRUE,dirty=TRUE WHERE id=?",
+            "UPDATE search_canonical_products c JOIN search_canonical_embedding_text t ON t.id=c.id
+             SET c.embedding=?,c.embedded=TRUE,c.embedding_fingerprint=SHA2(?,256),c.dirty=TRUE
+             WHERE c.id=? AND SHA2(t.passage,256)=SHA2(?,256)",
         )
         .bind(sqlx::types::Json(vector))
+        .bind(&text)
         .bind(key)
+        .bind(&text)
         .execute(&mut *conn)
         .await?;
     }
@@ -645,12 +667,14 @@ struct Document {
 
 async fn publish(conn: &mut MySqlConnection, search: &Search) -> anyhow::Result<bool> {
     let rows: Vec<Document> = sqlx::query_as(
-        "SELECT c.id,k.phrase,c.brand,c.category,c.embedding,
+        "SELECT c.id,k.phrase,c.brand,c.category,
+           CASE WHEN c.embedding_fingerprint=SHA2(t.passage,256) THEN c.embedding END AS embedding,
            EXISTS(SELECT 1 FROM search_catalog_sources s WHERE s.canonical_id=c.id AND s.variant_id=0) active,
            (SELECT JSON_ARRAYAGG(DISTINCT opt.phrase ORDER BY opt.phrase LIMIT 48)
             FROM search_catalog_sources s JOIN search_keyword_terms opt ON opt.id=s.keyword_id
             WHERE s.canonical_id=c.id AND s.variant_id>0) options
          FROM search_canonical_products c JOIN search_keyword_terms k ON k.id=c.keyword_id
+         LEFT JOIN search_canonical_embedding_text t ON t.id=c.id
          WHERE c.dirty=TRUE ORDER BY c.id LIMIT 128",
     ).fetch_all(&mut *conn).await?;
     if rows.is_empty() {
@@ -661,23 +685,49 @@ async fn publish(conn: &mut MySqlConnection, search: &Search) -> anyhow::Result<
     let mut deleted = Vec::new();
     let mut published = Vec::new();
     for row in &rows {
+        let id = canonical_point_id(&row.id);
         if row.active {
             published.push(&row.id);
-            documents.push(json!({
+            let options = row
+                .options
+                .as_ref()
+                .map(|v| v.0.as_slice())
+                .unwrap_or_default();
+            let searchable = keywords::normalize(&format!(
+                "{} {} {} {}",
+                row.phrase,
+                row.brand,
+                row.category,
+                options.join(" "),
+            ));
+            let payload = json!({
                 "id":row.id,"name":row.phrase,"brand":row.brand,"category":row.category,
-                "options":row.options.as_ref().map(|value| &value.0),
-                "_vectors":{(embeddings::MODEL):row.embedding.as_ref().map(|value| &value.0)}
-            }));
+                "options":options,(qdrant_index::TEXT):searchable,
+            });
+            documents.push(qdrant_index::point(
+                id,
+                payload,
+                row.embedding.as_ref().map(|v| v.0.clone()),
+            )?);
         } else {
             deleted.push(&row.id);
         }
     }
-    publish_documents(search, &search.canonical, &documents, &deleted).await?;
+    qdrant_index::publish(
+        &search.qdrant,
+        &search.canonical,
+        documents,
+        deleted.iter().map(|key| canonical_point_id(key)).collect(),
+    )
+    .await?;
 
     // Bind each ID so MariaDB can use the primary key for both batches.
     for (sql, batch) in [
         (
-            "UPDATE search_canonical_products SET dirty=FALSE WHERE id IN (",
+            "UPDATE search_canonical_products c LEFT JOIN search_canonical_embedding_text t ON t.id=c.id
+             SET c.dirty=FALSE,
+                 c.embedded=IF(c.embedding_fingerprint <=> SHA2(t.passage,256),c.embedded,FALSE)
+             WHERE c.id IN (",
             &published,
         ),
         (
@@ -703,35 +753,31 @@ async fn publish(conn: &mut MySqlConnection, search: &Search) -> anyhow::Result<
     Ok(true)
 }
 
-pub(super) async fn publish_documents(
-    search: &Search,
-    index: &Index,
-    documents: &[Value],
-    deleted: &[&String],
-) -> anyhow::Result<()> {
-    if !documents.is_empty() {
-        wait_for_task_with_timeout(
-            &search.client,
-            index.add_or_replace(documents, Some("id")).await?,
-            DOCUMENT_TASK_TIMEOUT,
-        )
-        .await?;
-    }
-    if !deleted.is_empty() {
-        wait_for_task_with_timeout(
-            &search.client,
-            index.delete_documents(deleted).await?,
-            DOCUMENT_TASK_TIMEOUT,
-        )
-        .await?;
-    }
-    Ok(())
+fn canonical_point_id(key: &str) -> qdrant_client::qdrant::PointId {
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, key.as_bytes())
+        .to_string()
+        .into()
 }
 
-#[derive(Deserialize)]
 pub(super) struct CanonicalHit {
     id: String,
     options: Option<Vec<String>>,
+}
+
+fn canonical_hits(points: Vec<ScoredPoint>) -> Vec<CanonicalHit> {
+    points
+        .into_iter()
+        .filter_map(|point| {
+            Some(CanonicalHit {
+                id: point.payload.get("id")?.as_str()?.to_owned(),
+                options: point
+                    .payload
+                    .get("options")
+                    .and_then(|v| v.as_list())
+                    .map(|options| options.iter().filter_map(|v| v.as_str().cloned()).collect()),
+            })
+        })
+        .collect()
 }
 
 pub(super) async fn hits(
@@ -739,15 +785,12 @@ pub(super) async fn hits(
     db: &MySqlPool,
     query: &str,
     allow_hint: bool,
-) -> Result<(Vec<CanonicalHit>, Option<String>), MeiliError> {
-    let filters = offer_filters(query);
+) -> anyhow::Result<(Vec<CanonicalHit>, Option<String>)> {
+    let normalized = keywords::normalize(&offer_filters(query).terms);
     let original = query;
-    let query = filters.terms;
-    let lexical = lexical_search(search, &query).await?;
-    let strong = lexical
-        .hits
-        .first()
-        .is_some_and(|hit| hit.ranking_score.is_some_and(|score| score >= 0.85));
+    let query = &normalized;
+    let lexical = lexical_search(search, query, true).await?;
+    let strong = !lexical.is_empty();
     if !strong {
         let option = keywords::normalize(original);
         let matches: Result<Vec<String>, _> = sqlx::query_scalar(
@@ -775,62 +818,60 @@ pub(super) async fn hits(
         }
     }
     let hint = if !strong && allow_hint {
-        keywords::spelling_hint(search, original, &query).await
+        keywords::spelling_hint(search, original, query).await
     } else {
         None
     };
     if let Some(hint) = hint
-        && let Ok(corrected) = lexical_search(search, &offer_filters(&hint).terms).await
-        && !corrected.hits.is_empty()
+        && let Ok(corrected) = lexical_search(
+            search,
+            &keywords::normalize(&offer_filters(&hint).terms),
+            true,
+        )
+        .await
+        && !corrected.is_empty()
     {
-        return Ok((
-            corrected.hits.into_iter().map(|hit| hit.result).collect(),
-            Some(hint),
-        ));
+        return Ok((corrected, Some(hint)));
     }
     if search.hybrid
         && !strong
-        && let Some(vector) = search.embedder.query(&query).await
+        && !query.is_empty()
+        && let Some(vector) = search.embedder.query(query).await
     {
-        let mut hybrid = search.canonical.search();
-        hybrid
-            .with_query(&query)
-            .with_limit(12)
-            .with_attributes_to_retrieve(Selectors::Some(&["id", "options"]))
-            .with_hybrid(embeddings::MODEL, 0.55)
-            .with_vector(&vector)
-            .with_ranking_score_threshold(0.55);
-        match tokio::time::timeout(Duration::from_millis(750), hybrid.execute::<CanonicalHit>())
-            .await
+        match tokio::time::timeout(
+            Duration::from_millis(750),
+            qdrant_index::hybrid(&search.qdrant, &search.canonical, query, vector),
+        )
+        .await
         {
-            Ok(Ok(result)) if !result.hits.is_empty() => {
-                return Ok((
-                    result.hits.into_iter().map(|hit| hit.result).collect(),
-                    None,
-                ));
-            }
+            Ok(Ok(points)) if !points.is_empty() => return Ok((canonical_hits(points), None)),
             Ok(Err(error)) => tracing::debug!(%error, "canonical hybrid fell back to keyword"),
             _ => {}
         }
     }
-    Ok((
-        lexical.hits.into_iter().map(|hit| hit.result).collect(),
-        None,
-    ))
+    if strong {
+        Ok((lexical, None))
+    } else {
+        Ok((lexical_search(search, query, false).await?, None))
+    }
 }
 
 async fn lexical_search(
     search: &Search,
     query: &str,
-) -> Result<meilisearch_sdk::search::SearchResults<CanonicalHit>, MeiliError> {
-    let mut request = search.canonical.search();
-    request
-        .with_query(query)
-        .with_limit(12)
-        .with_matching_strategy(MatchingStrategies::ALL)
-        .with_attributes_to_retrieve(Selectors::Some(&["id", "options"]))
-        .with_show_ranking_score(true);
-    request.execute::<CanonicalHit>().await
+    all_terms: bool,
+) -> anyhow::Result<Vec<CanonicalHit>> {
+    let points = qdrant_index::lexical(
+        &search.qdrant,
+        &search.canonical,
+        qdrant_index::TEXT,
+        query,
+        12,
+        all_terms,
+        true,
+    )
+    .await?;
+    Ok(canonical_hits(points))
 }
 
 pub(super) async fn offers(

@@ -301,13 +301,20 @@ async fn main() -> anyhow::Result<()> {
     dotenvy::dotenv().ok();
     tracing_subscriber::fmt::init();
     let args: Vec<_> = env::args().skip(1).collect();
+    let mut prepare_search = false;
     let (seed_test, amazon_import) = match args.as_slice() {
         [] => (false, None),
         [flag] if flag == "--seed-test" => (true, None),
+        [flag] if flag == "--prepare-search" => {
+            prepare_search = true;
+            (false, None)
+        }
         [flag, rest @ ..] if flag == "--import-amazon" => {
             (false, Some(amazon_import::Options::parse(rest)?))
         }
-        _ => anyhow::bail!("Usage: tosca-market [--seed-test | --import-amazon [--limit TOTAL]]"),
+        _ => anyhow::bail!(
+            "Usage: tosca-market [--seed-test | --prepare-search | --import-amazon [--limit TOTAL]]"
+        ),
     };
     let url = env::var("DATABASE_URL")
         .map_err(|_| anyhow::anyhow!("Set DATABASE_URL in the backend environment"))?;
@@ -376,6 +383,9 @@ async fn main() -> anyhow::Result<()> {
     if seed_test {
         return test_seed::run(&app).await;
     }
+    if prepare_search {
+        return search::prepare(&app).await;
+    }
     auth::seed(&app).await?;
     if setting("DEMO_CATALOG", "false") == "true" {
         catalog::seed(&app).await?;
@@ -387,9 +397,6 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(search::cleanup_worker(app.clone()));
     tokio::spawn(commerce::expire_unpaid_checkouts(app.clone()));
     tokio::spawn(auth::prune_expired_challenges(app.db.clone()));
-    if app.recommendations.enabled() {
-        tokio::spawn(recommendations::refresh_worker(app.clone()));
-    }
     if embedder.enabled() {
         tokio::spawn(embeddings::worker(
             app.db.clone(),

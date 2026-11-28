@@ -10,7 +10,7 @@ tokio = { version = "1", features = ["full"] }
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-native-tls", "mysql", "json", "migrate", "macros", "time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4", "v5"] }
 url = "2.5.9"
 time = { version = "0.3.55", features = ["formatting", "macros", "parsing"] }
 argon2 = "0.6"
@@ -21,14 +21,12 @@ csv = "1.4"
 anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = "0.3"
-futures-util = { version = "0.3", default-features = false, features = ["io"] }
-meilisearch-sdk = { version = "0.33", default-features = false, features = ["reqwest", "tls", "jwt_aws_lc_rs"] }
-# Enable response gzip negotiation and decoding in the Meilisearch SDK's HTTP client.
-reqwest = { version = "0.12", default-features = false, features = ["gzip"] }
+qdrant-client = { version = "1.20", default-features = false, features = ["serde"] }
+redis = { version = "1.8", features = ["connection-manager", "tokio-comp"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls"] }
 lettre = { version = "0.11.24", features = ["tokio1-native-tls"] }
 hex = "0.4"
 img4avif = { version = "0.7", default-features = false }
-stoolap = { version = "=0.5.1", default-features = false, features = ["parallel"] }
 fastembed = { version = "=7.8.0", default-features = false, features = ["ort-download-binaries-native-tls", "hf-hub-native-tls", "onig"] }
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
@@ -37,10 +35,6 @@ tower-http = { version = "0.7.1", features = ["compression-br", "compression-gzi
 [target.'cfg(windows)'.dependencies]
 fastembed = { version = "=7.8.0", default-features = false, features = ["directml"] }
 ort = { version = "=2.0.0-rc.15", default-features = false }
-
-[target.'cfg(all(target_os = "windows", target_arch = "x86_64"))'.dependencies]
-# Allow AWS-LC to build on Windows when NASM is unavailable.
-aws-lc-rs = { version = "1.19", default-features = false, features = ["prebuilt-nasm"] }
 
 [patch.crates-io]
 # Remove this adapter when rav1e and tokenizers no longer require paste.

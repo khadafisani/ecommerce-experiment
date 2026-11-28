@@ -145,7 +145,7 @@ impl Embedder {
     }
 }
 
-fn valid_vector(vector: &[f32]) -> bool {
+pub(super) fn valid_vector(vector: &[f32]) -> bool {
     vector.len() == DIMENSIONS && vector.iter().all(|v| v.is_finite())
 }
 
@@ -271,7 +271,7 @@ async fn publish(pool: &MySqlPool, embedder: &Embedder) -> anyhow::Result<bool> 
             tx.commit().await?;
             continue;
         }
-        sqlx::query(
+        let updated = sqlx::query(
             "UPDATE product_embeddings SET embedding=?,next_attempt_at=NULL
              WHERE product_id=? AND model=? AND fingerprint=? AND next_attempt_at IS NOT NULL",
         )
@@ -281,6 +281,15 @@ async fn publish(pool: &MySqlPool, embedder: &Embedder) -> anyhow::Result<bool> 
         .bind(&job.fingerprint)
         .execute(&mut *tx)
         .await?;
+        if updated.rows_affected() > 0 {
+            sqlx::query(
+                "INSERT INTO search_sync_jobs(entity_type,entity_id) VALUES ('product',?)
+                 ON DUPLICATE KEY UPDATE revision=revision+1,updated_at=CURRENT_TIMESTAMP(6)",
+            )
+            .bind(job.product_id)
+            .execute(&mut *tx)
+            .await?;
+        }
         tx.commit().await?;
     }
     connection.close().await?;

@@ -1,15 +1,5 @@
-use std::{
-    cmp::Reverse,
-    collections::{BTreeSet, HashMap},
-    time::Duration,
-};
+use std::{collections::BTreeSet, time::Duration};
 
-use meilisearch_sdk::{
-    errors::{Error as MeiliError, ErrorCode},
-    indexes::Index,
-    search::{MatchRange, MatchingStrategies, Selectors},
-    settings::{MinWordSizeForTypos, Settings, TypoToleranceSettings},
-};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{MySql, MySqlConnection, MySqlPool, QueryBuilder};
@@ -17,64 +7,12 @@ use sqlx::{MySql, MySqlConnection, MySqlPool, QueryBuilder};
 use super::{
     Search, canonical,
     extractor::{Extractor, Task},
-    settings_match, wait_for_task,
 };
-use crate::{embeddings, json};
 
-pub(super) const INDEX: &str = "tosca_market_keywords_v1";
 const MAX_ALIASES: usize = 5;
 const MIN_ALIAS_SEARCHES: u64 = 3;
 const MAX_SUGGESTION_CHARS: usize = 72;
 const MAX_SUGGESTION_WORDS: usize = 8;
-const SEMANTIC_CANDIDATES: usize = 32;
-
-pub(super) fn settings() -> Settings {
-    Settings::new()
-        .with_searchable_attributes(["phrase", "aliases"])
-        .with_filterable_attributes(["id", "aliases"])
-        .with_typo_tolerance(TypoToleranceSettings {
-            enabled: Some(true),
-            disable_on_attributes: Some(Vec::new()),
-            disable_on_words: Some(Vec::new()),
-            min_word_size_for_typos: Some(MinWordSizeForTypos {
-                one_typo: Some(3),
-                two_typos: Some(4),
-            }),
-            disable_on_numbers: Some(true),
-        })
-        .with_ranking_rules([
-            "words",
-            "typo",
-            "proximity",
-            "attribute",
-            "sort",
-            "exactness",
-            "demand:desc",
-        ])
-}
-
-pub(super) async fn ensure_index(
-    search: &Search,
-    index: &Index,
-    settings: Settings,
-) -> anyhow::Result<bool> {
-    let created = match search.client.get_index(&index.uid).await {
-        Ok(_) => false,
-        Err(MeiliError::Meilisearch(error)) if error.error_code == ErrorCode::IndexNotFound => {
-            wait_for_task(
-                &search.client,
-                search.client.create_index(&index.uid, Some("id")).await?,
-            )
-            .await?;
-            true
-        }
-        Err(error) => return Err(error.into()),
-    };
-    if created || !settings_match(index, &settings).await? {
-        wait_for_task(&search.client, index.set_settings(&settings).await?).await?;
-    }
-    Ok(created)
-}
 
 pub(super) fn normalize(value: &str) -> String {
     let lowered: String = value
@@ -128,130 +66,32 @@ pub(super) fn compact_phrase(phrase: &str) -> bool {
         && phrase.split_whitespace().count() <= MAX_SUGGESTION_WORDS
 }
 
-pub(super) fn leading_match(
-    positions: Option<&HashMap<String, Vec<MatchRange>>>,
-    attributes: &[&str],
-) -> bool {
-    positions.is_some_and(|positions| {
-        attributes.iter().any(|attribute| {
-            positions
-                .get(*attribute)
-                .is_some_and(|matches| matches.iter().any(|range| range.start == 0))
-        })
-    })
-}
-
-pub(super) async fn suggest(search: &Search, query: &str) -> Vec<Hit> {
-    const FIELDS: &[&str] = &["phrase", "aliases"];
-    let mut request = search.keywords.search();
-    request
-        .with_query(query)
-        .with_limit(24)
-        .with_matching_strategy(MatchingStrategies::ALL)
-        .with_attributes_to_retrieve(Selectors::Some(FIELDS))
-        .with_show_matches_position(true)
-        .with_show_ranking_score(true);
-    let lexical: Vec<_> = match request.execute::<Hit>().await {
-        Ok(result) => result
-            .hits
-            .into_iter()
-            .filter(|hit| {
-                compact_phrase(&hit.result.phrase)
-                    && leading_match(hit.matches_position.as_ref(), FIELDS)
-            })
-            .take(6)
-            .collect(),
-        Err(error) => {
-            tracing::debug!(%error, "keyword suggestions unavailable");
-            Vec::new()
-        }
-    };
-    if search.hybrid
-        && !lexical
-            .iter()
-            .any(|hit| hit.ranking_score.is_some_and(|score| score >= 0.85))
-    {
-        let normalized = normalize(query);
-        if normalized.chars().count() >= 3
-            && let Ok(suggestions) = tokio::time::timeout(
-                Duration::from_millis(750),
-                semantic_suggestions(search, &normalized),
-            )
-            .await
-            && !suggestions.is_empty()
-        {
-            return suggestions;
-        }
-    }
-    lexical.into_iter().map(|hit| hit.result).collect()
-}
-
-async fn semantic_suggestions(search: &Search, query: &str) -> Vec<Hit> {
-    #[derive(Deserialize)]
-    struct CategoryHit {
-        category: String,
-    }
-
-    let Some(vector) = search.embedder.query(query).await else {
-        return Vec::new();
-    };
-    let mut request = search.canonical.search();
-    request
-        .with_limit(SEMANTIC_CANDIDATES)
-        .with_attributes_to_retrieve(Selectors::Some(&["category"]))
-        .with_hybrid(embeddings::MODEL, 1.0)
-        .with_vector(&vector)
-        .with_ranking_score_threshold(0.85);
-    match request.execute::<CategoryHit>().await {
-        Ok(result) => suggested_categories(result.hits.into_iter().map(|hit| hit.result.category)),
-        Err(error) => {
-            tracing::debug!(%error, "semantic keyword suggestions unavailable");
-            Vec::new()
-        }
-    }
-}
-
-fn suggested_categories(categories: impl IntoIterator<Item = String>) -> Vec<Hit> {
-    let mut counts = HashMap::new();
-    for category in categories {
-        if compact_phrase(&category) {
-            *counts.entry(category).or_insert(0) += 1;
-        }
-    }
-    let mut supported: Vec<_> = counts
+pub(super) async fn suggest(search: &Search, query: &str) -> anyhow::Result<Vec<Hit>> {
+    Ok(search
+        .redis
+        .suggest("keywords", query, 12)
+        .await?
         .into_iter()
-        .filter(|(_, count)| *count >= SEMANTIC_CANDIDATES / 4)
-        .collect();
-    // Require agreement across most neighbors before suggesting a category.
-    if supported.iter().map(|(_, count)| count).sum::<usize>() < SEMANTIC_CANDIDATES * 3 / 4 {
-        return Vec::new();
-    }
-    supported.sort_unstable_by(|(a, a_count), (b, b_count)| {
-        (Reverse(*a_count), a).cmp(&(Reverse(*b_count), b))
-    });
-    supported
-        .into_iter()
-        .map(|(phrase, _)| Hit { phrase })
-        .collect()
+        .filter(|phrase| compact_phrase(phrase))
+        .take(6)
+        .map(|phrase| Hit { phrase })
+        .collect())
 }
 
 pub(super) async fn correction(search: &Search, query: &str) -> Option<String> {
     let normalized = normalize(query);
-    if normalized.is_empty() {
+    if !compact_phrase(&normalized) {
         return None;
     }
-    let filter = format!(
-        "id = {} OR aliases = {}",
-        json!(id(&normalized)),
-        json!(normalized)
-    );
-    let mut request = search.keywords.search();
-    request.with_filter(&filter).with_limit(2);
-    let hits = request.execute::<Hit>().await.ok()?.hits;
+    let hits = tokio::time::timeout(
+        Duration::from_millis(250),
+        search.redis.exact("keywords", &normalized, 2),
+    )
+    .await
+    .ok()?
+    .ok()?;
     match hits.as_slice() {
-        [hit] if hit.result.phrase != normalized && compact_phrase(&hit.result.phrase) => {
-            Some(hit.result.phrase.clone())
-        }
+        [phrase] if *phrase != normalized && compact_phrase(phrase) => Some(phrase.clone()),
         _ => None,
     }
 }
@@ -278,21 +118,14 @@ async fn candidates(search: &Search, value: &str) -> Vec<String> {
 }
 
 async fn catalog_matches(search: &Search, value: &str) -> Vec<String> {
-    let mut request = search.keywords.search();
-    request
-        .with_query(value)
-        .with_limit(18)
-        .with_matching_strategy(MatchingStrategies::ALL)
-        .with_attributes_to_search_on(&["phrase"])
-        .with_attributes_to_retrieve(Selectors::Some(&["phrase"]));
-    match request.execute::<Hit>().await {
-        Ok(result) => result
-            .hits
-            .into_iter()
-            .map(|hit| hit.result.phrase)
-            .collect(),
-        Err(_) => Vec::new(),
-    }
+    tokio::time::timeout(
+        Duration::from_millis(250),
+        search.redis.suggest("keywords", value, 18),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or_default()
 }
 
 fn dictionary_correction(raw: &str, candidates: &[String]) -> Option<String> {
@@ -570,19 +403,30 @@ pub(super) async fn publish(conn: &mut MySqlConnection, search: &Search) -> anyh
         return Ok(false);
     }
 
-    let mut documents = Vec::new();
-    let mut deleted = Vec::new();
-    for row in &rows {
-        if row.active && compact_phrase(&row.phrase) {
-            let aliases: Vec<_> = row.aliases.0.iter().map(|alias| &alias.phrase).collect();
-            documents.push(
-                json!({"id":row.id,"phrase":row.phrase,"aliases":aliases,"demand":row.demand}),
-            );
-        } else {
-            deleted.push(&row.id);
-        }
-    }
-    super::canonical::publish_documents(search, &search.keywords, &documents, &deleted).await?;
+    let updates = rows
+        .iter()
+        .map(|row| {
+            let mut entries = Vec::new();
+            if row.active && compact_phrase(&row.phrase) {
+                entries.push((
+                    row.phrase.clone(),
+                    row.phrase.clone(),
+                    row.demand.saturating_add(1),
+                ));
+                for alias in &row.aliases.0 {
+                    if alias.phrase != row.phrase && compact_phrase(&alias.phrase) {
+                        entries.push((
+                            alias.phrase.clone(),
+                            row.phrase.clone(),
+                            alias.submissions.saturating_add(1),
+                        ));
+                    }
+                }
+            }
+            (row.id.clone(), entries)
+        })
+        .collect::<Vec<_>>();
+    search.redis.publish("keywords", &updates).await?;
 
     // A bound ID list lets MariaDB use the primary key for this batch.
     let mut update =
@@ -599,39 +443,6 @@ pub(super) async fn publish(conn: &mut MySqlConnection, search: &Search) -> anyh
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn semantic_suggestions_require_category_agreement() {
-        let clothing = [
-            ("Men's Clothing", 16),
-            ("Girls' Clothing", 15),
-            ("Men's Shoes", 1),
-        ];
-        let suggestions = suggested_categories(
-            clothing
-                .into_iter()
-                .flat_map(|(category, count)| std::iter::repeat_n(category.to_owned(), count)),
-        );
-        let phrases: Vec<_> = suggestions.into_iter().map(|hit| hit.phrase).collect();
-        assert_eq!(phrases, ["Men's Clothing", "Girls' Clothing"]);
-
-        let scattered = [
-            ("Men's Clothing", 12),
-            ("Men's Shoes", 8),
-            ("Men's Accessories", 4),
-            ("Girls' Clothing", 3),
-            ("Video Games", 3),
-            ("Suitcases", 2),
-        ];
-        assert!(
-            suggested_categories(
-                scattered.into_iter().flat_map(|(category, count)| {
-                    std::iter::repeat_n(category.to_owned(), count)
-                })
-            )
-            .is_empty()
-        );
-    }
 
     #[test]
     fn typo_correction_preserves_product_details() {
@@ -675,13 +486,5 @@ mod tests {
             "men s 2 in 1 running shorts 5 quick dry gym athletic workout shorts for men with phone pockets"
         ));
         assert!(!compact_phrase("a b c d e f g h i"));
-
-        let incidental =
-            serde_json::from_value(json!({"phrase":[{"start":81,"length":5}]})).unwrap();
-        assert!(!leading_match(Some(&incidental), &["phrase", "aliases"]));
-        let alias =
-            serde_json::from_value(json!({"aliases":[{"start":0,"length":4,"indices":[0]}]}))
-                .unwrap();
-        assert!(leading_match(Some(&alias), &["phrase", "aliases"]));
     }
 }
