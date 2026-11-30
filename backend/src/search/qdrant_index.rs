@@ -1,19 +1,24 @@
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
+use anyhow::Context;
 use qdrant_client::{
     Payload, Qdrant,
     qdrant::{
-        Condition, CreateCollectionBuilder, CreateFieldIndexCollectionBuilder, DeletePointsBuilder,
-        Distance, FieldType, Filter, Fusion, PointId, PointStruct, PrefetchQueryBuilder, Query,
-        QueryPointsBuilder, ScoredPoint, TextIndexParams, TextQuery, TextScoringParams,
-        TextScoringType, TokenizerType, UpsertPointsBuilder, VectorParamsBuilder,
-        VectorsConfigBuilder, point_id::PointIdOptions,
+        CollectionInfo, Condition, CreateCollectionBuilder, CreateFieldIndexCollectionBuilder,
+        Datatype, DeletePointsBuilder, Distance, FieldType, Filter, Fusion, HnswConfigDiffBuilder,
+        Memory, PointId, PointStruct, PrefetchQueryBuilder, Query, QueryPointsBuilder, ScoredPoint,
+        TextIndexParams, TextQuery, TextScoringParams, TextScoringType, TokenizerType,
+        UpdateCollectionBuilder, UpsertPointsBuilder, VectorParamsBuilder, VectorParamsDiffBuilder,
+        VectorParamsDiffMap, VectorsConfigBuilder, point_id::PointIdOptions, vectors_config,
+        vectors_config_diff,
     },
 };
 
 use crate::{Value, embeddings, setting};
 
 pub(super) const TEXT: &str = "search_text";
+const VECTOR_MEMORY: Memory = Memory::Cold;
+const HNSW_MEMORY: Memory = Memory::Cold;
 
 pub(super) fn connect() -> anyhow::Result<Qdrant> {
     Ok(
@@ -43,9 +48,15 @@ pub(super) async fn ensure(
             let mut config = VectorsConfigBuilder::default();
             config.add_named_vector_params(
                 embeddings::MODEL,
-                VectorParamsBuilder::new(embeddings::DIMENSIONS as u64, Distance::Cosine),
+                VectorParamsBuilder::new(embeddings::DIMENSIONS as u64, Distance::Cosine)
+                    .datatype(Datatype::Turbo8)
+                    .memory(VECTOR_MEMORY),
             );
-            request = request.vectors_config(config);
+            request = request.vectors_config(config).hnsw_config(
+                HnswConfigDiffBuilder::default()
+                    .memory(HNSW_MEMORY)
+                    .inline_storage(false),
+            );
         }
         client.create_collection(request).await?;
     }
@@ -54,6 +65,9 @@ pub(super) async fn ensure(
         .await?
         .result
         .ok_or_else(|| anyhow::anyhow!("Qdrant collection information missing for {collection}"))?;
+    if vectors {
+        ensure_embedding_storage(client, collection, &info).await?;
+    }
     for &field in text_fields {
         if info.payload_schema.get(field).is_some_and(|field| field.params.as_ref()
             .and_then(|params| params.index_params.as_ref())
@@ -89,6 +103,65 @@ pub(super) async fn ensure(
     Ok(())
 }
 
+async fn ensure_embedding_storage(
+    client: &Qdrant,
+    collection: &str,
+    info: &CollectionInfo,
+) -> anyhow::Result<()> {
+    let config = info
+        .config
+        .as_ref()
+        .with_context(|| format!("Qdrant configuration missing for {collection}"))?;
+    let vector = config
+        .params
+        .as_ref()
+        .and_then(|params| params.vectors_config.as_ref())
+        .and_then(|config| match config.config.as_ref()? {
+            vectors_config::Config::ParamsMap(vectors) => vectors.map.get(embeddings::MODEL),
+            vectors_config::Config::Params(_) => None,
+        })
+        .with_context(|| {
+            format!(
+                "Qdrant collection {collection} is missing {}",
+                embeddings::MODEL
+            )
+        })?;
+    anyhow::ensure!(
+        vector.datatype() == Datatype::Turbo8,
+        "Qdrant collection {collection} must use the turbo8 embedding datatype"
+    );
+
+    if vector.memory() == VECTOR_MEMORY
+        && config
+            .hnsw_config
+            .is_some_and(|hnsw| hnsw.memory() == HNSW_MEMORY && !hnsw.inline_storage())
+    {
+        return Ok(());
+    }
+
+    let vectors = VectorParamsDiffMap::from(HashMap::from([(
+        embeddings::MODEL.to_owned(),
+        VectorParamsDiffBuilder::default()
+            .memory(VECTOR_MEMORY)
+            .build(),
+    )]));
+    client
+        .update_collection(
+            UpdateCollectionBuilder::new(collection)
+                .vectors_config(vectors_config_diff::Config::ParamsMap(vectors))
+                .hnsw_config(
+                    HnswConfigDiffBuilder::default()
+                        .memory(HNSW_MEMORY)
+                        .inline_storage(false),
+                ),
+        )
+        .await
+        .with_context(|| {
+            format!("Updating embedding storage for Qdrant collection {collection}")
+        })?;
+    Ok(())
+}
+
 pub(super) fn point(
     id: PointId,
     payload: Value,
@@ -97,7 +170,7 @@ pub(super) fn point(
     let payload = Payload::try_from(payload)?;
     let vectors = embedding
         .filter(|vector| embeddings::valid_vector(vector))
-        .map(|vector| std::collections::HashMap::from([(embeddings::MODEL.to_owned(), vector)]))
+        .map(|vector| HashMap::from([(embeddings::MODEL.to_owned(), vector)]))
         .unwrap_or_default();
     Ok(PointStruct::new(id, vectors, payload))
 }

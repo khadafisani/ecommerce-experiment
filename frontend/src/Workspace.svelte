@@ -8,6 +8,7 @@
   import ProductInitials from './ProductInitials.svelte';
   import RecordHistory from './RecordHistory.svelte';
   import ResponsiveImage from './ResponsiveImage.svelte';
+  import TaxonomyBrowser from './TaxonomyBrowser.svelte';
   import Fields, {type Field} from './Fields.svelte';
   let {portal,parts,account}: {portal:string;parts:string[];account:Row}=$props();
   let admin=$derived(portal==='admin');
@@ -16,7 +17,8 @@
   let record=$derived(admin?parts[2]:parts[3]);
   let base=$derived(admin?'/admin':'/merchant/'+activeShop?.id);
   let error=$state(''), feedback=$state(''), pending=$state(false), loading=$state(true);
-  let data=$state<Row>({}), rows=$state<Row[]>([]), couriers=$state<Row[]>([]), terms=$state<Row[]>([]);
+  let data=$state<Row>({}), rows=$state<Row[]>([]), couriers=$state<Row[]>([]);
+  let termsOpen=$state(false);
   let historyRevision=$state(0);
   let editor=$state<{ title:string;fields:Field[];action:(data:Row)=>Promise<void> }|null>(null);
   let status=$state(''), sort=$state(''), duration=$state('day'), q=$state(''), shopFilter=$state(''), userFilter=$state('');
@@ -73,8 +75,7 @@
       else if(!admin&&record&&record!=='new') {
         data=await get(base+'/'+section+'/'+record+params({status:section==='products'?duration:null,sort}));
         if(section==='orders') couriers=await get<Row[]>('/couriers');
-      } else if(!admin&&record==='new') terms=await get<Row[]>('/categories');
-      else {
+      } else if(admin||record!=='new') {
         rows=await get<Row[]>(base+'/'+section+params({q,status,sort,shop:shopFilter,category:userFilter}));
       }
     }catch(e){if(!controller.signal.aborted)error=message(e);}
@@ -254,7 +255,10 @@
       <section class="panel section"><h2>{admin?'Moderation queue':'Recent orders'}</h2>{@render filter(admin,admin)}{#if admin}<h3>Products awaiting review</h3>{@render productRows(data.products??[])}<h3 class="section">Brands & categories awaiting review</h3>{@render taxonomyRows(data.taxonomy??[])}{:else}{@render orderRows(data.orders??[])}{/if}</section>
     {:else if section==='products'&&record==='new'&&!admin}
       <section class="panel"><h2>Product information</h2>
-        {#if terms.length}<details><summary>Approved brands and categories</summary><p>{terms.map(term=>term.name).join(' · ')}</p></details>{/if}
+        <details bind:open={termsOpen}>
+          <summary>Approved brands and categories</summary>
+          {#if termsOpen}<TaxonomyBrowser chooseKind />{/if}
+        </details>
         <Fields fields={[...productFields(),...variantFields().map(field=>({...field,name:'v_'+field.name,label:field.name==='name'?'First variant name':field.label}))]} button="Submit for review" submit={createProduct}/>
       </section>
     {:else if section==='products'&&record&&!admin&&data.id}

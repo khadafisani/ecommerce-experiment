@@ -302,6 +302,7 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
     let args: Vec<_> = env::args().skip(1).collect();
     let mut prepare_search = false;
+    let mut compress_embeddings = None;
     let (seed_test, amazon_import) = match args.as_slice() {
         [] => (false, None),
         [flag] if flag == "--seed-test" => (true, None),
@@ -309,11 +310,19 @@ async fn main() -> anyhow::Result<()> {
             prepare_search = true;
             (false, None)
         }
+        [flag] if flag == "--compress-product-embeddings" => {
+            compress_embeddings = Some(embeddings::storage::Table::Listings);
+            (false, None)
+        }
+        [flag] if flag == "--compress-canonical-embeddings" => {
+            compress_embeddings = Some(embeddings::storage::Table::Canonical);
+            (false, None)
+        }
         [flag, rest @ ..] if flag == "--import-amazon" => {
             (false, Some(amazon_import::Options::parse(rest)?))
         }
         _ => anyhow::bail!(
-            "Usage: tosca-market [--seed-test | --prepare-search | --import-amazon [--limit TOTAL]]"
+            "Usage: tosca-market [--seed-test | --prepare-search | --compress-product-embeddings | --compress-canonical-embeddings | --import-amazon [--limit TOTAL]]"
         ),
     };
     let url = env::var("DATABASE_URL")
@@ -348,6 +357,9 @@ async fn main() -> anyhow::Result<()> {
         .await?;
     tracing::info!(%version, "MariaDB connected");
     sqlx::migrate!().run(&db).await?;
+    if let Some(table) = compress_embeddings {
+        return embeddings::storage::compress_existing(&db, table).await;
+    }
     if let Some(options) = amazon_import {
         let search = search::Search::new(false, embeddings::Embedder::new(false))?;
         return amazon_import::run(&db, &search, options).await;

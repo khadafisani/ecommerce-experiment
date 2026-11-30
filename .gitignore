@@ -16,3 +16,6 @@ skills-lock.json
 amazon_categories.csv
 amazon_products.csv
 **/import-amazon.ps1
+/backend/import-food.py
+*.parquet
+command.txt

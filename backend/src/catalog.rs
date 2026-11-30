@@ -5,7 +5,7 @@ use axum::{
     extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path, Query, State},
     routing::{get, post},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, time::Duration};
 use tokio::sync::Semaphore;
 
@@ -217,8 +217,92 @@ async fn similar_products(
             .await?,
     )
 }
-async fn categories(State(app): State<App>) -> Result {
-    Ok(Json(json!(rows(&app.db, "SELECT JSON_OBJECT('id',id,'name',name,'kind',kind) FROM taxonomy WHERE status='approved' ORDER BY name").await?)))
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum TaxonomyKind {
+    #[default]
+    Category,
+    Brand,
+}
+
+#[derive(Deserialize)]
+struct TaxonomyFilter {
+    #[serde(default)]
+    kind: TaxonomyKind,
+    letter: Option<char>,
+    q: Option<String>,
+    cursor: Option<String>,
+    names: Option<String>,
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+struct TaxonomyItem {
+    id: i64,
+    name: String,
+    kind: String,
+}
+
+async fn categories(State(app): State<App>, Query(filter): Query<TaxonomyFilter>) -> Result {
+    const PAGE_SIZE: u32 = 30;
+    let kind = match filter.kind {
+        TaxonomyKind::Category => "category",
+        TaxonomyKind::Brand => "brand",
+    };
+    let mut query = sqlx::QueryBuilder::<MySql>::new(
+        "SELECT id,name,kind FROM taxonomy WHERE status='approved' AND kind=",
+    );
+    query.push_bind(kind);
+    if let Some(names) = filter.names.as_deref() {
+        let names: Vec<_> = names.lines().take(17).collect();
+        if !(1..=16).contains(&names.len()) {
+            return Err(Error::bad("Provide between 1 and 16 taxonomy names"));
+        }
+        query.push(" AND name IN (");
+        let mut binds = query.separated(",");
+        for name in names {
+            binds.push_bind(text(name, 120)?);
+        }
+        binds.push_unseparated(")");
+    }
+    if let Some(letter) = filter.letter {
+        if !letter.is_ascii_alphabetic() {
+            return Err(Error::bad("Choose a letter from A to Z"));
+        }
+        query
+            .push(" AND name LIKE ")
+            .push_bind(format!("{}%", letter.to_ascii_uppercase()));
+    }
+    if let Some(term) = filter.q.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
+        let term = text(term, 120)?;
+        let escaped = term
+            .replace('!', "!!")
+            .replace('%', "!%")
+            .replace('_', "!_");
+        query
+            .push(" AND name LIKE ")
+            .push_bind(format!("%{escaped}%"))
+            .push(" ESCAPE '!'");
+    }
+    if let Some(cursor) = filter.cursor.as_deref() {
+        if cursor.chars().count() > 120 {
+            return Err(Error::bad("Invalid taxonomy cursor"));
+        }
+        // Taxonomy names are unique within each kind under this column's collation.
+        query.push(" AND name > ").push_bind(cursor);
+    }
+    let mut items = query
+        .push(" ORDER BY name LIMIT ")
+        .push_bind(PAGE_SIZE + 1)
+        .build_query_as::<TaxonomyItem>()
+        .fetch_all(&app.db)
+        .await?;
+    let cursor = if items.len() > PAGE_SIZE as usize {
+        items.pop();
+        items.last().map(|item| item.name.as_str())
+    } else {
+        None
+    };
+    Ok(Json(json!({"items":items,"cursor":cursor})))
 }
 async fn couriers(State(app): State<App>) -> Result {
     Ok(Json(json!(rows(&app.db,"SELECT JSON_OBJECT('id',id,'name',name,'url',url,'logo',logo) FROM couriers ORDER BY id").await?)))

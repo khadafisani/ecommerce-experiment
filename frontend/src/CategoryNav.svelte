@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { ChevronDown, Headphones, House, LayoutGrid, Search, Shirt, Sparkles, Volleyball } from '@lucide/svelte';
+  import { ChevronDown, Headphones, House, LayoutGrid, Shirt, Sparkles, Volleyball } from '@lucide/svelte';
   import { api, params } from './api';
+  import TaxonomyBrowser from './TaxonomyBrowser.svelte';
 
   let { category, storefrontHome }: { category: string | null; storefrontHome: boolean } = $props();
 
@@ -14,47 +15,21 @@
   ];
 
   let names = $state.raw<string[]>([]);
-  let loading = $state(true);
-  let failed = $state(false);
   let open = $state(false);
-  let search = $state('');
   let picker: HTMLDetailsElement;
   let trigger: HTMLElement;
-  let pending: AbortController | undefined;
 
   const shortcuts = $derived(shortcutGroups.flatMap(({ names: choices, icon }) => {
     const name = choices.find(choice => names.includes(choice));
     return name ? [{ icon, name }] : [];
   }));
-  const query = $derived(search.trim().toLocaleLowerCase());
-  const filtered = $derived(query ? names.filter(name => name.toLocaleLowerCase().includes(query)) : names);
-  const letterGroups = $derived.by(() => {
-    const groups = new Map<string, string[]>();
-    for (const name of filtered) {
-      const letter = name.trim().normalize('NFD').match(/^\p{L}/u)?.[0].toLocaleUpperCase() ?? '#';
-      const group = groups.get(letter);
-      if (group) group.push(name);
-      else groups.set(letter, [name]);
-    }
-    return [...groups].sort(([a], [b]) => a.localeCompare(b));
-  });
-
-  async function loadCategories() {
-    pending?.abort();
-    const controller = new AbortController();
-    pending = controller;
-    loading = true;
-    failed = false;
+  async function loadShortcuts(signal: AbortSignal) {
+    const choices = shortcutGroups.flatMap(group => group.names).join('\n');
     try {
-      const entries = await api<{ name: string; kind: string }[]>('/categories', 'GET', undefined, true, controller.signal);
-      if (!controller.signal.aborted) names = [...new Set(entries.filter(entry => entry.kind === 'category').map(entry => entry.name))];
+      const { items } = await api<{ items: { name: string }[] }>('/categories' + params({ names: choices }), 'GET', undefined, true, signal);
+      if (!signal.aborted) names = items.map(item => item.name);
     } catch {
-      if (!controller.signal.aborted) failed = true;
-    } finally {
-      if (pending === controller) {
-        pending = undefined;
-        loading = false;
-      }
+      // The category browser can still be opened if shortcuts are unavailable.
     }
   }
 
@@ -75,8 +50,9 @@
   }
 
   onMount(() => {
-    void loadCategories();
-    return () => pending?.abort();
+    const controller = new AbortController();
+    void loadShortcuts(controller.signal);
+    return () => controller.abort();
   });
 </script>
 
@@ -92,31 +68,11 @@
       </summary>
       {#if open}
         <div class="category-menu">
-          <label class="category-filter">
-            <Search size={17} />
-            <input type="search" aria-label="Filter categories" placeholder="Filter categories" bind:value={search} />
-          </label>
-          {#if loading}
-            <p class="category-message" role="status">Loading categories…</p>
-          {:else if failed}
-            <p class="category-message" role="status">Categories could not load.</p>
-            <button class="category-retry" onclick={loadCategories}>Try again</button>
-          {:else if letterGroups.length}
-            <div class="category-list">
-              {#each letterGroups as [letter, entries] (letter)}
-                <div class="category-group">
-                  <h2 class="category-letter"><span>{letter}</span></h2>
-                  <ul aria-label={letter === '#' ? 'Other categories' : 'Categories starting with ' + letter}>
-                    {#each entries as name (name)}
-                      <li><a href={categoryLink(name)} aria-current={name === category ? 'page' : undefined} onclick={() => open = false}>{name}</a></li>
-                    {/each}
-                  </ul>
-                </div>
-              {/each}
-            </div>
-          {:else}
-            <p class="category-message" role="status">{query ? 'No matching categories.' : 'No categories available.'}</p>
-          {/if}
+          <TaxonomyBrowser>
+            {#snippet entry({ name })}
+              <a class="category-link" href={categoryLink(name)} aria-current={name === category ? 'page' : undefined} onclick={() => open = false}>{name}</a>
+            {/snippet}
+          </TaxonomyBrowser>
         </div>
       {/if}
     </details>
@@ -173,7 +129,7 @@
     font-weight: 600;
     white-space: nowrap;
   }
-  .category-shortcuts a:hover, .category-list a:hover, a[aria-current="page"] {
+  .category-shortcuts a:hover, .category-link:hover, a[aria-current="page"] {
     color: var(--green);
     background: #e6f4ec;
   }
@@ -188,79 +144,14 @@
     background: var(--paper);
     box-shadow: 0 12px 35px #091e1926;
   }
-  .category-filter {
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    padding-inline: 10px;
-    border: 1px solid var(--line);
-    border-radius: 8px;
-    background: #f4f7f5;
-    color: var(--muted);
-  }
-  .category-filter:focus-within { outline: 2px solid #52a793; outline-offset: 2px; }
-  .category-filter input {
-    width: 100%;
-    min-width: 0;
-    padding-inline: 0;
-    border: 0;
-    outline: none;
-    background: transparent;
-  }
-  .category-list {
-    max-height: min(52dvh, 360px);
-    overflow-y: auto;
-    overscroll-behavior: contain;
-    margin: 8px 0 0;
-    padding: 3px;
-  }
-  .category-group + .category-group { margin-top: 8px; }
-  .category-letter {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    margin: 0;
-    padding: 4px 8px;
-    background: var(--paper);
-  }
-  .category-letter span {
-    display: grid;
-    place-items: center;
-    min-width: 34px;
-    min-height: 34px;
-    padding-inline: 4px;
-    border-radius: 8px;
-    background: var(--mint);
-    color: var(--green);
-    font-size: 20px;
-    font-weight: 800;
-    letter-spacing: normal;
-    line-height: 1;
-  }
-  .category-letter::after {
-    content: '';
-    flex: 1;
-    height: 1px;
-    background: var(--line);
-  }
-  .category-group ul {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 3px 7px;
-    margin: 3px 0 0;
-    padding: 0;
-    list-style: none;
-  }
-  .category-list a {
+  .category-link {
     display: block;
     padding: 8px;
     border-radius: 7px;
     color: #435a50;
     overflow-wrap: anywhere;
   }
-  .category-list a[aria-current="page"] { color: var(--green); font-weight: 700; }
-  .category-message { color: var(--muted); margin: 12px 4px 4px; }
-  .category-retry { margin-top: 6px; }
+  .category-link[aria-current="page"] { color: var(--green); font-weight: 700; }
 
   @media (max-width: 1020px) {
     .category-shortcuts a { padding-inline: 8px; }

@@ -106,11 +106,19 @@ Set `ALLOW_TEST_ACCOUNTS=true` only on the isolated local development backend to
 - Explore shows personalized products first, then products trending over seven days, followed by the catalog in newest-first order. Shoppers can switch to **Newest**. The feed uses a signed cursor across backend replicas.
 - Set `SEMANTIC_SEARCH_ENABLED=true` to combine Qdrant BM25 and multilingual E5 for submitted queries with weaker lexical matches. Either feature flag initializes the local model. `EMBEDDINGS_DEVICE=directml` enables larger batches on Windows and falls back to CPU if initialization fails. Use `HF_HOME` to prewarm the model cache.
 
+### Compress existing search embeddings
+
+MariaDB stores new listing and canonical product embeddings as Zstandard-compressed, little-endian `f32` values. The search workers can read either format during conversion.
+
+1. Stop any backend running the previous code. From `backend/`, run `cargo run --release -- --compress-product-embeddings` for listings or `cargo run --release -- --compress-canonical-embeddings` for canonical products. Each command converts the existing JSON vectors in batches, verifies every vector bit for bit, and can be rerun after an interruption.
+2. On a file-per-table InnoDB deployment, reclaim space after conversion by rebuilding the converted table. Use `ALTER TABLE product_embeddings FORCE, ALGORITHM=INPLACE, LOCK=NONE;` for listings or the same statement on `search_canonical_products` for canonical products. The rebuild needs temporary disk space.
+
 ## Search indexes
 
-- Start the local GLiNER workers from `backend/` before starting the backend. Fastino GLiNER 2.5 is the default model. The backend tries `SEARCH_GLINER_URL` (GPU on `http://127.0.0.1:11439`) first and uses `SEARCH_GLINER_FALLBACK_URL` (CPU on `http://127.0.0.1:11435`) while the primary is unavailable. It retries the GPU after 30 seconds. Use an empty fallback URL for a single worker.
+- Start the local Fastino GLiNER 2.5 workers from `backend/` before starting the backend. The backend tries `SEARCH_GLINER_URL` (GPU on `http://127.0.0.1:11439`) first and uses `SEARCH_GLINER_FALLBACK_URL` (CPU on `http://127.0.0.1:11435`) while the primary is unavailable. It retries the GPU after 30 seconds. Use an empty fallback URL for a single worker.
 - Redis completes compact phrases from active product and variant names. Exact prefixes have priority, and fuzzy prefixes and validated aliases handle typos. Submitted queries reuse the dictionary for corrections and preserve model numbers and offer details. Autocomplete does not record typed queries.
 - Qdrant stores listing, shop, and canonical product search projections. MariaDB remains the source for live visibility, price, and same-variant storage and condition checks. Edits, deletes, and stock changes flow through durable MariaDB queues. During a Redis outage, submitted search can keep using Qdrant and recommendation fallbacks can read MariaDB.
+- Listings and canonical products use the `cold` memory tier for both Qdrant `turbo8` vectors and HNSW graphs. Qdrant reads graph pages on demand, so initial vector searches can be slower. The backend updates existing `_v2` collections in place, and Qdrant applies the settings as it optimizes segments in the background. When upgrading from the `_v1` collections, stop the previous backend and let startup or `--prepare-search` build the `_v2` collections from MariaDB. The old collections still occupy disk and memory until retired.
 
 ```powershell
 py -3.12 -m venv "$env:LOCALAPPDATA\ToscaMarket\gliner"
@@ -129,13 +137,7 @@ $glinerGpuPython = "$env:LOCALAPPDATA\ToscaMarket\gliner-xpu\Scripts\python.exe"
 & $glinerGpuPython gliner_worker.py --device xpu --port 11439 --batch-size 16
 ```
 
-For a trial, run the chosen GLiNER model in a separate terminal. The `/health` endpoint reports its model and device. To use a trial for queued extraction, set `SEARCH_GLINER_URL` to its loopback address before starting the backend.
-
-```powershell
-& $glinerPython gliner_worker.py --model gliner-community/gliner_small-v2.5 --port 11436
-& $glinerPython gliner_worker.py --model muchad/gliner-id --port 11437
-& $glinerPython gliner_worker.py --model urchade/gliner_multi-v2.1 --port 11438
-```
+The worker's `/health` endpoint reports its model and device.
 
 The GPU requirements pin PyTorch 2.14.0 because 2.15.0 has an indexing regression on Meteor Lake and Arrow Lake integrated GPUs. [PyTorch issue](https://github.com/pytorch/pytorch/issues/201672)
 

@@ -5,6 +5,8 @@ use fastembed::{AutoDevicePolicy, EmbeddingModel, TextEmbedding, TextInitOptions
 use sqlx::{Connection, MySql, MySqlConnection, MySqlPool, QueryBuilder};
 use tokio::sync::{Mutex, OnceCell};
 
+pub(crate) mod storage;
+
 pub const MODEL: &str = "e5_small_v1";
 pub const DIMENSIONS: usize = 384;
 const QUERY_EMBEDDING_BUDGET: Duration = Duration::from_secs(1);
@@ -166,8 +168,10 @@ pub async fn enqueue(conn: &mut MySqlConnection, products: &[i64]) -> anyhow::Re
     query.push(
         " ON DUPLICATE KEY UPDATE
          embedding=IF(model<>VALUES(model) OR fingerprint<>VALUES(fingerprint),NULL,embedding),
+         embedding_zstd=IF(model<>VALUES(model) OR fingerprint<>VALUES(fingerprint),NULL,embedding_zstd),
          next_attempt_at=IF(model<>VALUES(model) OR fingerprint<>VALUES(fingerprint)
-                            OR (embedding IS NULL AND next_attempt_at IS NULL),UTC_TIMESTAMP(6),next_attempt_at),
+                            OR (embedding IS NULL AND embedding_zstd IS NULL AND next_attempt_at IS NULL),
+                            UTC_TIMESTAMP(6),next_attempt_at),
          model=VALUES(model),fingerprint=VALUES(fingerprint)",
     );
     query.build().execute(conn).await?;
@@ -229,6 +233,7 @@ async fn publish(pool: &MySqlPool, embedder: &Embedder) -> anyhow::Result<bool> 
         anyhow::ensure!(vectors.len() == count, "Embedding batch size mismatch");
         vectors.into_iter()
     };
+    let mut compressor = storage::compressor()?;
     for job in jobs {
         let vector = job.passage.as_ref().and_then(|_| vectors.next());
         let mut tx = connection.begin().await?;
@@ -272,10 +277,10 @@ async fn publish(pool: &MySqlPool, embedder: &Embedder) -> anyhow::Result<bool> 
             continue;
         }
         let updated = sqlx::query(
-            "UPDATE product_embeddings SET embedding=?,next_attempt_at=NULL
+            "UPDATE product_embeddings SET embedding_zstd=?,embedding=NULL,next_attempt_at=NULL
              WHERE product_id=? AND model=? AND fingerprint=? AND next_attempt_at IS NOT NULL",
         )
-        .bind(sqlx::types::Json(vector))
+        .bind(storage::encode(&mut compressor, &vector)?)
         .bind(job.product_id)
         .bind(MODEL)
         .bind(&job.fingerprint)
