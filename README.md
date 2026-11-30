@@ -115,20 +115,25 @@ MariaDB stores new listing and canonical product embeddings as Zstandard-compres
 
 ## Search indexes
 
-- Start the local Fastino GLiNER 2.5 workers from `backend/` before starting the backend. The backend tries `SEARCH_GLINER_URL` (GPU on `http://127.0.0.1:11439`) first and uses `SEARCH_GLINER_FALLBACK_URL` (CPU on `http://127.0.0.1:11435`) while the primary is unavailable. It retries the GPU after 30 seconds. Use an empty fallback URL for a single worker.
+- Start the Rust Fastino worker before starting the backend. The backend sends extraction requests to `SEARCH_GLINER_URL`, which defaults to `http://127.0.0.1:11439`.
 - Redis completes compact phrases from active product and variant names. Exact prefixes have priority, and fuzzy prefixes and validated aliases handle typos. Submitted queries reuse the dictionary for corrections and preserve model numbers and offer details. Autocomplete does not record typed queries.
 - Qdrant stores listing, shop, and canonical product search projections. MariaDB remains the source for live visibility, price, and same-variant storage and condition checks. Edits, deletes, and stock changes flow through durable MariaDB queues. During a Redis outage, submitted search can keep using Qdrant and recommendation fallbacks can read MariaDB.
 - Listings and canonical products use the `cold` memory tier for both Qdrant `turbo8` vectors and HNSW graphs. Qdrant reads graph pages on demand, so initial vector searches can be slower. The backend updates existing `_v2` collections in place, and Qdrant applies the settings as it optimizes segments in the background. When upgrading from the `_v1` collections, stop the previous backend and let startup or `--prepare-search` build the `_v2` collections from MariaDB. The old collections still occupy disk and memory until retired.
 
+### Run Fastino on Intel Arc
+
+From `backend/` in Windows x64 PowerShell, download and verify the pinned model and runtime, then start the worker. The setup script can resume interrupted downloads. The worker uses OpenVINO for both ONNX graphs with CPU fallback disabled. Its ONNX Runtime runs in a separate process from the backend’s E5 model.
+
 ```powershell
-py -3.12 -m venv "$env:LOCALAPPDATA\ToscaMarket\gliner"
-$glinerPython = "$env:LOCALAPPDATA\ToscaMarket\gliner\Scripts\python.exe"
-& $glinerPython -m pip install torch --index-url https://download.pytorch.org/whl/cpu
-& $glinerPython -m pip install -r gliner-common-requirements.txt
-& $glinerPython gliner_worker.py
+.\gliner-worker\setup.ps1
+cargo run --release --locked --manifest-path .\gliner-worker\Cargo.toml
 ```
 
-For the Fastino GPU worker on Intel Arc, use a separate environment. The GPU requirements file installs the pinned XPU PyTorch build along with the shared GLiNER dependencies.
+Once the worker prints its ready message, `Invoke-RestMethod http://127.0.0.1:11439/health` reports `openvino:GPU`. The worker binds to localhost. `GLINER_PORT` changes the port, and `GLINER_ASSET_DIR` selects a different local model and runtime directory. The encoder uses a fixed 256-token input for typical requests and loads a larger fixed shape on demand for longer inputs.
+
+### Roll back to the Python Fastino worker
+
+Stop the Rust worker and run the Python worker on port `11439`. The backend can keep its existing `SEARCH_GLINER_URL` and reconnect to the replacement worker. If you are setting up the Python GPU environment for the first time, use these commands from `backend/`.
 
 ```powershell
 py -3.12 -m venv "$env:LOCALAPPDATA\ToscaMarket\gliner-xpu"
@@ -137,7 +142,15 @@ $glinerGpuPython = "$env:LOCALAPPDATA\ToscaMarket\gliner-xpu\Scripts\python.exe"
 & $glinerGpuPython gliner_worker.py --device xpu --port 11439 --batch-size 16
 ```
 
-The worker's `/health` endpoint reports its model and device.
+To run the Python CPU worker as the primary, use `--port 11439`. To use it alongside the primary as an automatic fallback, start it on port `11435`, set `SEARCH_GLINER_FALLBACK_URL=http://127.0.0.1:11435`, and restart the backend. With a fallback configured, the backend waits 30 seconds before retrying the primary after a failed request.
+
+```powershell
+py -3.12 -m venv "$env:LOCALAPPDATA\ToscaMarket\gliner"
+$glinerPython = "$env:LOCALAPPDATA\ToscaMarket\gliner\Scripts\python.exe"
+& $glinerPython -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+& $glinerPython -m pip install -r gliner-common-requirements.txt
+& $glinerPython gliner_worker.py
+```
 
 The GPU requirements pin PyTorch 2.14.1 because 2.15.0 has an indexing regression on Meteor Lake and Arrow Lake integrated GPUs. [PyTorch issue](https://github.com/pytorch/pytorch/issues/201672)
 

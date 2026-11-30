@@ -1,4 +1,6 @@
 /backend/target/
+/backend/gliner-worker/target/
+/backend/gliner-worker/assets/
 /frontend/node_modules/
 /frontend/dist/
 /backend/uploads/
@@ -11,6 +13,7 @@ scripts
 skills-lock.json
 *.lock
 !/backend/Cargo.lock
+!/backend/gliner-worker/Cargo.lock
 !/frontend/bun.lock
 .codex
 amazon_categories.csv

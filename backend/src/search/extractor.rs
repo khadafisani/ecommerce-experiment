@@ -44,7 +44,7 @@ struct Response {
 impl Extractor {
     pub(super) fn new() -> anyhow::Result<Self> {
         let primary = setting("SEARCH_GLINER_URL", "http://127.0.0.1:11439");
-        let fallback = setting("SEARCH_GLINER_FALLBACK_URL", "http://127.0.0.1:11435");
+        let fallback = std::env::var("SEARCH_GLINER_FALLBACK_URL").unwrap_or_default();
         let primary = primary.trim_end_matches('/');
         let fallback = fallback.trim_end_matches('/');
         Ok(Self {
