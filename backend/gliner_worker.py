@@ -29,12 +29,18 @@ FASTINO_SCHEMAS = {
 
 
 def best_span(text, mentions):
-    """Return a source span. GLiNER's end offset has varied across loaders."""
-    for mention in sorted(mentions, key=lambda item: item["confidence"], reverse=True):
+    """Return the highest-confidence mention whose text appears in the source."""
+    best = None
+    best_confidence = float("-inf")
+    for mention in mentions:
+        confidence = mention["confidence"]
+        if confidence <= best_confidence:
+            continue
         value = mention["text"].strip()
         if value and value in text:
-            return value
-    return None
+            best = value
+            best_confidence = confidence
+    return best
 
 
 def extract_fastino(model, batch_size, task, texts):
@@ -44,7 +50,6 @@ def extract_fastino(model, batch_size, task, texts):
         schema,
         batch_size=batch_size,
         threshold=0.5,
-        include_spans=True,
         include_confidence=True,
     )
     if len(outputs) != len(texts):

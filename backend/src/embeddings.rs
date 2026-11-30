@@ -11,7 +11,8 @@ pub const MODEL: &str = "e5_small_v1";
 pub const DIMENSIONS: usize = 384;
 const QUERY_EMBEDDING_BUDGET: Duration = Duration::from_secs(1);
 const CPU_BATCH_SIZE: u32 = 8;
-const GPU_BATCH_SIZE: u32 = 128;
+const GPU_BATCH_SIZE: u32 = 64;
+const GPU_QUEUE_LIMIT: u32 = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Device {
@@ -190,6 +191,10 @@ async fn publish(pool: &MySqlPool, embedder: &Embedder) -> anyhow::Result<bool> 
         return Ok(false);
     };
     let batch_size = model.device.batch_size();
+    let queue_limit = match model.device {
+        Device::Cpu => batch_size,
+        Device::DirectMl => GPU_QUEUE_LIMIT,
+    };
     let mut connection = MySqlConnection::connect_with(&pool.connect_options()).await?;
     let owns_job: Option<i32> =
         sqlx::query_scalar("SELECT GET_LOCK(CONCAT('tosca-embeddings-',MD5(DATABASE())),0)")
@@ -207,13 +212,21 @@ async fn publish(pool: &MySqlPool, embedder: &Embedder) -> anyhow::Result<bool> 
          ORDER BY e.next_attempt_at,e.product_id LIMIT ?",
     )
     .bind(MODEL)
-    .bind(batch_size)
+    .bind(queue_limit)
     .fetch_all(&mut connection)
     .await?;
     if jobs.is_empty() {
         return Ok(false);
     }
-    let passages: Vec<_> = jobs.iter().filter_map(|job| job.passage.clone()).collect();
+    let mut passages = Vec::with_capacity(jobs.len());
+    let jobs: Vec<_> = jobs
+        .into_iter()
+        .map(|job| {
+            let has_passage = job.passage.is_some();
+            passages.extend(job.passage);
+            (job.product_id, job.fingerprint, has_passage)
+        })
+        .collect();
     let mut vectors = if passages.is_empty() {
         Vec::new().into_iter()
     } else {
@@ -234,26 +247,26 @@ async fn publish(pool: &MySqlPool, embedder: &Embedder) -> anyhow::Result<bool> 
         vectors.into_iter()
     };
     let mut compressor = storage::compressor()?;
-    for job in jobs {
-        let vector = job.passage.as_ref().and_then(|_| vectors.next());
+    for (product_id, fingerprint, has_passage) in jobs {
+        let vector = if has_passage { vectors.next() } else { None };
         let mut tx = connection.begin().await?;
         // Read and lock the current versioned rows before updating the queue row.
         // MariaDB can hide those rows when the view is read inside UPDATE.
         let current: Option<String> = sqlx::query_scalar(
             "SELECT SHA2(passage,256) FROM recommendation_product_text WHERE id=? FOR UPDATE",
         )
-        .bind(job.product_id)
+        .bind(product_id)
         .fetch_optional(&mut *tx)
         .await?;
-        if current.as_deref() != Some(job.fingerprint.as_str()) {
+        if current.as_deref() != Some(fingerprint.as_str()) {
             // enqueue() will requeue this row if the product becomes eligible again.
             sqlx::query(
                 "UPDATE product_embeddings SET next_attempt_at=NULL
                  WHERE product_id=? AND model=? AND fingerprint=? AND next_attempt_at IS NOT NULL",
             )
-            .bind(job.product_id)
+            .bind(product_id)
             .bind(MODEL)
-            .bind(&job.fingerprint)
+            .bind(&fingerprint)
             .execute(&mut *tx)
             .await?;
             tx.commit().await?;
@@ -268,9 +281,9 @@ async fn publish(pool: &MySqlPool, embedder: &Embedder) -> anyhow::Result<bool> 
                 "UPDATE product_embeddings SET next_attempt_at=UTC_TIMESTAMP(6)+INTERVAL 60 SECOND
                  WHERE product_id=? AND model=? AND fingerprint=?",
             )
-            .bind(job.product_id)
+            .bind(product_id)
             .bind(MODEL)
-            .bind(&job.fingerprint)
+            .bind(&fingerprint)
             .execute(&mut *tx)
             .await?;
             tx.commit().await?;
@@ -281,9 +294,9 @@ async fn publish(pool: &MySqlPool, embedder: &Embedder) -> anyhow::Result<bool> 
              WHERE product_id=? AND model=? AND fingerprint=? AND next_attempt_at IS NOT NULL",
         )
         .bind(storage::encode(&mut compressor, &vector)?)
-        .bind(job.product_id)
+        .bind(product_id)
         .bind(MODEL)
-        .bind(&job.fingerprint)
+        .bind(&fingerprint)
         .execute(&mut *tx)
         .await?;
         if updated.rows_affected() > 0 {
@@ -291,7 +304,7 @@ async fn publish(pool: &MySqlPool, embedder: &Embedder) -> anyhow::Result<bool> 
                 "INSERT INTO search_sync_jobs(entity_type,entity_id) VALUES ('product',?)
                  ON DUPLICATE KEY UPDATE revision=revision+1,updated_at=CURRENT_TIMESTAMP(6)",
             )
-            .bind(job.product_id)
+            .bind(product_id)
             .execute(&mut *tx)
             .await?;
         }
