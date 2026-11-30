@@ -931,7 +931,7 @@ async fn eligible_offers(
     };
     let mut statement = QueryBuilder::<MySql>::new(
         "WITH eligible AS (
-            SELECT h.position,p.id,p.name,v.price,
+            SELECT h.position,p.id,p.name,v.price,s.name AS shop,
               ROW_NUMBER() OVER (PARTITION BY h.position ORDER BY v.stock > 0 DESC,v.price,p.id,v.id) choice
             FROM JSON_TABLE(",
     );
@@ -964,11 +964,14 @@ async fn eligible_offers(
                 .push_bind(pattern);
         }
     }
-    statement.push(") SELECT id,name,price FROM eligible WHERE choice=1 ORDER BY position LIMIT 6");
-    let rows: Vec<(i64, String, i64)> = statement.build_query_as().fetch_all(db).await?;
+    statement
+        .push(") SELECT id,name,price,shop FROM eligible WHERE choice=1 ORDER BY position LIMIT 6");
+    let rows: Vec<(i64, String, i64, String)> = statement.build_query_as().fetch_all(db).await?;
     Ok(rows
         .into_iter()
-        .map(|(id, name, price)| json!({"id":id,"name":name,"lowest_price":price}))
+        .map(
+            |(id, name, price, shop)| json!({"id":id,"name":name,"lowest_price":price,"shop":shop}),
+        )
         .collect())
 }
 

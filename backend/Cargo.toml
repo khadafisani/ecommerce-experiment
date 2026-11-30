@@ -2,12 +2,20 @@
 name = "tosca-market"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.100.1"
 
 [dependencies]
 axum = { version = "=0.8.9", features = ["multipart"] }
 tokio = { version = "1", features = ["full"] }
-sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-native-tls", "mysql", "json", "migrate", "macros", "time"] }
+sqlx = { version = "0.9.1", default-features = false, features = [
+    "runtime-tokio",
+    "tls-native-tls",
+    "mysql",
+    "json",
+    "migrate",
+    "macros",
+    "time",
+] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4", "v5"] }
@@ -15,26 +23,43 @@ url = "2.5.9"
 time = { version = "0.3.55", features = ["formatting", "macros", "parsing"] }
 argon2 = "0.6"
 jsonwebtoken = { version = "12", features = ["rust_crypto"] }
-sha2 = "0.11"
+sha2 = "0.11.3"
 dotenvy = "0.15"
 csv = "1.4"
 anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = "0.3"
-qdrant-client = { version = "1.20", default-features = false, features = ["serde"] }
+qdrant-client = { version = "1.20", default-features = false, features = [
+    "serde",
+] }
 redis = { version = "1.8", features = ["connection-manager", "tokio-comp"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls"] }
+reqwest = { version = "0.13.5", default-features = false, features = [
+    "json",
+    "native-tls-no-alpn",
+] }
 lettre = { version = "0.11.24", features = ["tokio1-native-tls"] }
 hex = "0.4"
 img4avif = { version = "0.7", default-features = false }
-fastembed = { version = "=7.8.0", default-features = false, features = ["ort-download-binaries-native-tls", "hf-hub-native-tls", "onig"] }
+fastembed = { version = "=7.8.0", default-features = false, features = [
+    "ort-download-binaries-native-tls",
+    "hf-hub-native-tls",
+    "onig",
+] }
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.7.1", features = ["compression-br", "compression-gzip", "compression-zstd", "fs", "trace"] }
+tower-http = { version = "0.7.1", features = [
+    "compression-br",
+    "compression-gzip",
+    "compression-zstd",
+    "fs",
+    "trace",
+] }
 zstd = { version = "0.14", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
-fastembed = { version = "=7.8.0", default-features = false, features = ["directml"] }
+fastembed = { version = "=7.8.0", default-features = false, features = [
+    "directml",
+] }
 ort = { version = "=2.0.0-rc.15", default-features = false }
 
 [patch.crates-io]

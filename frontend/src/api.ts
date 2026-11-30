@@ -252,9 +252,8 @@ function recordGuestSignal(productId: number, kind: GuestSignal['kind']) {
   if (!Number.isSafeInteger(productId) || productId <= 0) return;
   const now = nowInSeconds();
   const day = Math.floor(now / secondsPerDay);
-  const signals = guestSignals(now);
-  if (signals.some(signal => signal.product_id === productId && signal.kind === kind
-    && Math.floor(signal.at / secondsPerDay) === day)) return;
+  const signals = guestSignals(now).filter(signal => !(signal.product_id === productId && signal.kind === kind
+    && Math.floor(signal.at / secondsPerDay) === day));
   saveGuestSignals([{ product_id: productId, kind, at: now }, ...signals].slice(0, guestSignalLimit));
 }
 

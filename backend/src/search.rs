@@ -215,19 +215,17 @@ pub async fn query(State(app): State<App>, Query(options): Query<SearchQuery>) -
 async fn autocomplete(app: &App, query: &str) -> Result {
     let normalized = keywords::normalize(query);
     let search = &app.search;
-    let products = async {
-        let suggestions = keywords::suggest(search, &normalized).await?;
-        let listings = if suggestions.is_empty() {
-            search.redis.suggest("listings", &normalized, 12).await?
-        } else {
-            Vec::new()
-        };
-        Ok::<_, anyhow::Error>((suggestions, suggestion_ids(listings)))
-    };
-    let ((suggestions, products), shops) =
-        tokio::try_join!(products, search.redis.suggest("shops", &normalized, 8),)
-            .map_err(unavailable)?;
-    let Json(mut response) = visible_hits(&app.db, &products, &suggestion_ids(shops)).await?;
+    let (mut suggestions, shops) = tokio::try_join!(
+        keywords::suggest(search, &normalized),
+        search.redis.suggest("shops", &normalized, 8),
+    )
+    .map_err(unavailable)?;
+    if suggestions.is_empty() {
+        suggestions.push(keywords::Hit {
+            phrase: query.to_owned(),
+        });
+    }
+    let Json(mut response) = visible_hits(&app.db, &[], &suggestion_ids(shops)).await?;
     response["keywords"] = json!(suggestions);
     Ok(Json(response))
 }
@@ -243,14 +241,15 @@ pub(super) async fn visible_hits(db: &MySqlPool, products: &[i64], shops: &[i64]
     let mut product_rows = HashMap::new();
     let mut shop_rows = HashMap::new();
     if !products.is_empty() || !shops.is_empty() {
+        type VisibleHit = (bool, i64, String, Option<i64>, Option<String>);
         // Search indexing is asynchronous. Use the source of truth for visibility and prices.
-        let rows: Vec<(bool, i64, String, Option<i64>)> = sqlx::query_as(
-            "SELECT TRUE,p.id,p.name,(SELECT MIN(v.price) FROM variants v WHERE v.product_id=p.id AND v.enabled)
+        let rows: Vec<VisibleHit> = sqlx::query_as(
+            "SELECT TRUE,p.id,p.name,(SELECT MIN(v.price) FROM variants v WHERE v.product_id=p.id AND v.enabled),s.name
              FROM JSON_TABLE(?, '$[*]' COLUMNS(id BIGINT PATH '$')) hits
              JOIN products p ON p.id=hits.id JOIN shops s ON s.id=p.shop_id
              WHERE p.status='active' AND NOT s.suspended
              UNION ALL
-             SELECT FALSE,s.id,s.name,NULL
+             SELECT FALSE,s.id,s.name,NULL,NULL
              FROM JSON_TABLE(?, '$[*]' COLUMNS(id BIGINT PATH '$')) hits
              JOIN shops s ON s.id=hits.id WHERE NOT s.suspended",
         )
@@ -258,9 +257,12 @@ pub(super) async fn visible_hits(db: &MySqlPool, products: &[i64], shops: &[i64]
         .bind(json!(shops).to_string())
         .fetch_all(db)
         .await?;
-        for (product, id, name, price) in rows {
+        for (product, id, name, price, shop) in rows {
             if product {
-                product_rows.insert(id, json!({"id":id,"name":name,"lowest_price":price}));
+                product_rows.insert(
+                    id,
+                    json!({"id":id,"name":name,"lowest_price":price,"shop":shop}),
+                );
             } else {
                 shop_rows.insert(id, json!({"id":id,"name":name}));
             }

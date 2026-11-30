@@ -4,8 +4,8 @@ A compact Indonesian marketplace with a Svelte storefront and separate merchant 
 
 | Folder      | Contents                                                                               |
 | ----------- | -------------------------------------------------------------------------------------- |
-| `frontend/` | Svelte 5.58.0, Bun 1.4.4, Vite, and UI assets                                          |
-| `backend/`  | Rust 1.100.0, Axum 0.8.9, MariaDB migrations, demo fixtures, and backend configuration |
+| `frontend/` | Svelte 5.59.2, Bun 1.4.5, Vite, and UI assets                                          |
+| `backend/`  | Rust 1.100.1, Axum 0.8.9, MariaDB migrations, demo fixtures, and backend configuration |
 
 ## Run locally
 
@@ -14,8 +14,8 @@ A compact Indonesian marketplace with a Svelte storefront and separate merchant 
 | Dependency         | Download and setup                                                                                                                                                                                                                                      |
 | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Git                | Install Git if you need to clone the repository. [Git downloads](https://git-scm.com/downloads/)                                                                                                                                                        |
-| Rust 1.100.0       | Install with `rustup`. The backend pins the toolchain in [`rust-toolchain.toml`](backend/rust-toolchain.toml). On Windows, install the Visual Studio C++ Build Tools if prompted by the installer. [Install Rust](https://rust-lang.org/tools/install/) |
-| Bun 1.4.4          | Use Bun to install frontend dependencies and run Vite. [Bun downloads](https://bun.com/), [v1.4.4 release](https://github.com/oven-sh/bun/releases/tag/bun-v1.4.4)                                                                                      |
+| Rust 1.100.1       | Install with `rustup`. The backend pins the toolchain in [`rust-toolchain.toml`](backend/rust-toolchain.toml). On Windows, install the Visual Studio C++ Build Tools if prompted by the installer. [Install Rust](https://rust-lang.org/tools/install/) |
+| Bun 1.4.5          | Use Bun to install frontend dependencies and run Vite. [Bun downloads](https://bun.com/), [v1.4.5 release](https://github.com/oven-sh/bun/releases/tag/bun-v1.4.5)                                                                                      |
 | MariaDB 12.3.4     | Choose the server package for your platform. On Windows, the MSI can install MariaDB as a service. Set a root password and enable TCP/IP on port `3306` during setup. [Download MariaDB](https://mariadb.org/download/?t=mariadb&p=mariadb&r=12.3.4)    |
 | Qdrant 1.20.2 | Run the Qdrant server with REST port `6333` and gRPC port `6334`. The backend connects over gRPC. [Qdrant releases](https://github.com/qdrant/qdrant/releases/tag/v1.20.2) |
 | Redis 8.2.11 | Run Redis with Search support on port `6379`. RedisInsight on port `5540` is an optional development tool. [Redis Search](https://redis.io/docs/latest/develop/ai/search-and-query/) |
@@ -103,7 +103,7 @@ Set `ALLOW_TEST_ACCOUNTS=true` only on the isolated local development backend to
 
 - Set `RECOMMENDATIONS_ENABLED=true` to enable **For you** and personalized recommendations on product pages. The API accepts `product_id`, `category_id`, `shop_id`, `min_price`, `max_price`, and `sort` (`relevance`, `newest`, `price_asc`, or `price_desc`). Responses are private and excluded from HTTP caching.
 - Qdrant ranks listings using recent views and cart activity, order history, and related items bought together in paid checkouts. Products from eligible checkouts in the last 30 days are excluded across recommendation and Explore pages. MariaDB checks live availability and prices. Account activity is retained for 90 days and guest browser activity for 30 days.
-- Explore shows personalized products first, then products trending over seven days, followed by the catalog in newest-first order. Shoppers can switch to **Newest**. The feed uses a signed cursor across backend replicas.
+- Explore blends up to four recent categories using batches of product IDs in Qdrant. Recent carts and orders carry more weight than views, and repeat views of the same product count once. Personalized products appear first, followed by products trending over seven days and the catalog in newest-first order. Shoppers can switch to **Newest**. The feed uses a signed cursor across backend replicas.
 - Set `SEMANTIC_SEARCH_ENABLED=true` to combine Qdrant BM25 and multilingual E5 for submitted queries with weaker lexical matches. Either feature flag initializes the local model. `EMBEDDINGS_DEVICE=directml` enables larger batches on Windows and falls back to CPU if initialization fails. Use `HF_HOME` to prewarm the model cache.
 
 ### Compress existing search embeddings
@@ -139,7 +139,7 @@ $glinerGpuPython = "$env:LOCALAPPDATA\ToscaMarket\gliner-xpu\Scripts\python.exe"
 
 The worker's `/health` endpoint reports its model and device.
 
-The GPU requirements pin PyTorch 2.14.0 because 2.15.0 has an indexing regression on Meteor Lake and Arrow Lake integrated GPUs. [PyTorch issue](https://github.com/pytorch/pytorch/issues/201672)
+The GPU requirements pin PyTorch 2.14.1 because 2.15.0 has an indexing regression on Meteor Lake and Arrow Lake integrated GPUs. [PyTorch issue](https://github.com/pytorch/pytorch/issues/201672)
 
 ### Migrate an existing catalog
 
