@@ -62,6 +62,10 @@ fastembed = { version = "=7.8.0", default-features = false, features = [
 ] }
 ort = { version = "=2.0.0-rc.15", default-features = false }
 
+[target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
+regex = "1"
+tokenizers = { version = "=0.23.2", default-features = false, features = ["onig"] }
+
 [patch.crates-io]
 # Remove this adapter when rav1e and tokenizers no longer require paste.
 paste = { path = "compat/paste" }

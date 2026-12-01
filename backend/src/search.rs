@@ -10,6 +10,8 @@ use crate::{App, Error, Json, MySql, Result, StatusCode, Value, embeddings, json
 
 mod canonical;
 mod extractor;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod gliner;
 mod keywords;
 pub(crate) mod qdrant_index;
 mod redis_index;

@@ -3,6 +3,8 @@ mod auth;
 mod catalog;
 mod commerce;
 mod embeddings;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod model_runtime;
 mod operations;
 mod recommendations;
 mod search;

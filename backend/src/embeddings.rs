@@ -47,6 +47,8 @@ fn load_model(device: Device) -> anyhow::Result<TextEmbedding> {
         .with_max_length(384)
         .with_cache_dir(std::env::temp_dir().join("tosca-embedding-models"))
         .with_show_download_progress(false);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let options = options.with_environment(crate::model_runtime::environment()?);
     let options = match device {
         Device::Cpu => options.with_auto_device(AutoDevicePolicy::PreferCPU),
         #[cfg(windows)]

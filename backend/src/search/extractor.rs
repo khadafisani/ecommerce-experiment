@@ -7,12 +7,21 @@ use tokio::time::Instant;
 
 use crate::{json, setting};
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+use super::gliner::LocalExtractor;
+
 const CPU_BATCH_SIZE: usize = 32;
 const PRIMARY_TIMEOUT: Duration = Duration::from_secs(20);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const RETRY_PRIMARY_AFTER: Duration = Duration::from_secs(30);
 
-pub(super) struct Extractor {
+pub(super) enum Extractor {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    Local(LocalExtractor),
+    Http(HttpExtractor),
+}
+
+pub(super) struct HttpExtractor {
     client: Client,
     primary: String,
     fallback: Option<String>,
@@ -43,6 +52,37 @@ struct Response {
 
 impl Extractor {
     pub(super) fn new() -> anyhow::Result<Self> {
+        let default = if cfg!(all(windows, target_arch = "x86_64")) {
+            "local"
+        } else {
+            "http"
+        };
+        match setting("SEARCH_GLINER_MODE", default).as_str() {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            "local" => Ok(Self::Local(LocalExtractor::new())),
+            "http" => Ok(Self::Http(HttpExtractor::new()?)),
+            _ => anyhow::bail!("SEARCH_GLINER_MODE must select http or local (Windows x64)"),
+        }
+    }
+
+    pub(super) async fn extract(
+        &mut self,
+        task: Task,
+        texts: &[String],
+    ) -> anyhow::Result<Vec<Entities>> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        match self {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            Self::Local(extractor) => extractor.extract(task, texts.to_vec()).await,
+            Self::Http(extractor) => extractor.extract(task, texts).await,
+        }
+    }
+}
+
+impl HttpExtractor {
+    fn new() -> anyhow::Result<Self> {
         let primary = setting("SEARCH_GLINER_URL", "http://127.0.0.1:11439");
         let fallback = std::env::var("SEARCH_GLINER_FALLBACK_URL").unwrap_or_default();
         let primary = primary.trim_end_matches('/');
@@ -58,14 +98,7 @@ impl Extractor {
         })
     }
 
-    pub(super) async fn extract(
-        &mut self,
-        task: Task,
-        texts: &[String],
-    ) -> anyhow::Result<Vec<Entities>> {
-        if texts.is_empty() {
-            return Ok(Vec::new());
-        }
+    async fn extract(&mut self, task: Task, texts: &[String]) -> anyhow::Result<Vec<Entities>> {
         let Some(fallback) = &self.fallback else {
             return self
                 .request(&self.primary, REQUEST_TIMEOUT, task, texts)
@@ -167,7 +200,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
-        let mut extractor = Extractor {
+        let mut extractor = HttpExtractor {
             client: Client::new(),
             primary: format!("http://{address}/primary"),
             fallback: Some(format!("http://{address}/cpu")),
