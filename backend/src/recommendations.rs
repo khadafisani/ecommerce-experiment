@@ -98,6 +98,12 @@ struct Filters {
     sort: Sort,
 }
 
+impl Filters {
+    fn allows_catalog_fallback(&self) -> bool {
+        self.product_id.is_none() || self.category_id.is_some()
+    }
+}
+
 #[derive(Deserialize)]
 struct Request {
     #[serde(flatten)]
@@ -199,34 +205,48 @@ async fn recommendations(
         return Err(Error::bad("Invalid recommendation filters"));
     }
     let user = User::optional(&headers, &app).await?;
+    let mut filters = input.filters;
+    if let Some(id) = filters.product_id {
+        let category_id: Option<Option<i64>> = sqlx::query_scalar(
+            "SELECT p.category_id FROM products p JOIN shops s ON s.id=p.shop_id
+             WHERE p.id=? AND p.status='active' AND NOT s.suspended",
+        )
+        .bind(id)
+        .fetch_optional(&app.db)
+        .await?;
+        let Some(category_id) = category_id else {
+            return Ok(reply(true, Vec::new()));
+        };
+        if let Some(category_id) = category_id {
+            if filters.category_id.is_some_and(|id| id != category_id) {
+                return Ok(reply(true, Vec::new()));
+            }
+            filters.category_id = Some(category_id);
+        }
+    }
     let excluded = recent_purchases(&app, user.as_ref()).await?;
-    let ranking = candidate_ids(
-        &app,
-        user.as_ref(),
-        &input.filters,
-        input.signals,
-        &excluded,
-    )
-    .await;
-    let mut items = ranked_cards(&app.db, &input.filters, &ranking, limit).await?;
-    if items.len() < limit {
+    let ranking = candidate_ids(&app, user.as_ref(), &filters, input.signals, &excluded).await;
+    let mut items = ranked_cards(&app.db, &filters, &ranking, limit).await?;
+    if items.len() < limit && filters.allows_catalog_fallback() {
         let mut seen: Vec<_> = items
             .iter()
             .filter_map(|card| card["id"].as_i64())
             .collect();
         seen.extend_from_slice(&excluded);
-        items.extend(live_cards(&app.db, &input.filters, None, &seen, limit - items.len()).await?);
+        items.extend(live_cards(&app.db, &filters, None, &seen, limit - items.len()).await?);
     }
-    if matches!(input.filters.sort, Sort::PriceAsc | Sort::PriceDesc) {
+    if matches!(filters.sort, Sort::PriceAsc | Sort::PriceDesc) {
         items.sort_by(|a, b| {
             let price = a["lowest_price"].as_i64().cmp(&b["lowest_price"].as_i64());
-            let price = if matches!(input.filters.sort, Sort::PriceDesc) {
+            let price = if matches!(filters.sort, Sort::PriceDesc) {
                 price.reverse()
             } else {
                 price
             };
             price.then_with(|| b["id"].as_i64().cmp(&a["id"].as_i64()))
         });
+    } else if matches!(filters.sort, Sort::Newest) {
+        items.sort_by_key(|item| Reverse(item["id"].as_i64()));
     }
     items.truncate(limit);
     Ok(reply(true, items))
@@ -244,18 +264,19 @@ async fn candidate_ids(
     } else {
         CANDIDATES
     };
-    if user.is_some_and(|user| !user.is_guest()) {
-        signals.clear();
-    } else {
-        normalize_guest_signals(&mut signals, OffsetDateTime::now_utc().unix_timestamp());
-    }
-    let ordered = matches!(
-        filters.sort,
-        Sort::Newest | Sort::PriceAsc | Sort::PriceDesc
-    );
-    let mut profile = if ordered {
+    let ordered = filters.allows_catalog_fallback()
+        && matches!(
+            filters.sort,
+            Sort::Newest | Sort::PriceAsc | Sort::PriceDesc
+        );
+    let mut profile = if ordered || filters.product_id.is_some() {
         Vec::new()
     } else {
+        if user.is_some_and(|user| !user.is_guest()) {
+            signals.clear();
+        } else {
+            normalize_guest_signals(&mut signals, OffsetDateTime::now_utc().unix_timestamp());
+        }
         match tokio::time::timeout(Duration::from_secs(2), fetch_profile(app, user, signals)).await
         {
             Ok(Ok(profile)) => profile,
@@ -267,7 +288,10 @@ async fn candidate_ids(
         if ordered {
             return ordered_candidates(app, filters, excluded, limit).await;
         }
-        let (positive, negative) = examples(app, filters.product_id, &profile, excluded).await?;
+        let (positive, negative) = match filters.product_id {
+            Some(id) => (vec![VectorInput::new_id(point_id(id))], Vec::new()),
+            None => examples(app, &profile, excluded).await?,
+        };
         if positive.is_empty() {
             return Ok(Vec::new());
         }
@@ -302,11 +326,14 @@ async fn candidate_ids(
             }
         }
     };
-    if ids.len() < CANDIDATES && matches!(filters.sort, Sort::Relevance | Sort::Explore) {
+    if filters.product_id.is_none()
+        && ids.len() < CANDIDATES
+        && matches!(filters.sort, Sort::Relevance | Sort::Explore)
+    {
         let explore = matches!(filters.sort, Sort::Explore);
         let leaderboard = fallback_leaderboard(app, explore).await.unwrap_or_default();
         for id in leaderboard {
-            if !excluded.contains(&id) && !ids.contains(&id) && filters.product_id != Some(id) {
+            if !excluded.contains(&id) && !ids.contains(&id) {
                 ids.push(id);
             }
             if ids.len() >= CANDIDATES {
@@ -632,7 +659,6 @@ async fn ordered_candidates(
 
 async fn examples(
     app: &App,
-    context: Option<i64>,
     profile: &[Signal],
     excluded: &[i64],
 ) -> anyhow::Result<(Vec<VectorInput>, Vec<VectorInput>)> {
@@ -649,9 +675,6 @@ async fn examples(
         }
     }
     let mut anchors = Vec::new();
-    if let Some(context) = context.filter(|id| !excluded.contains(id)) {
-        anchors.push(context);
-    }
     for id in recent.iter().take(5) {
         match co_purchases(app, *id).await {
             Ok(ids) => {

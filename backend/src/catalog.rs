@@ -139,9 +139,9 @@ pub async fn reviews(app: &App, id: i64) -> Result<Vec<Value>> {
     decode_rows(sqlx::query_scalar("SELECT JSON_OBJECT('id',r.id,'user',u.name,'rating',r.rating,'body',r.body,'media',JSON_EXTRACT(r.media,'$'),'reply',r.reply,'created_at',r.created_at) FROM reviews r JOIN users u ON u.id=r.user_id WHERE r.product_id=? AND NOT r.deleted ORDER BY r.id DESC LIMIT 100").bind(id).fetch_all(&app.db).await?)
 }
 async fn product(State(app): State<App>, Path(id): Path<i64>, headers: HeaderMap) -> Result {
-    let (raw, shop_id, category_id): (String, i64, Option<i64>) = sqlx::query_as(
+    let (raw, category_id): (String, Option<i64>) = sqlx::query_as(
         "SELECT JSON_OBJECT('id',p.id,'name',p.name,'description',p.description,'image',p.image,
-            'shop',s.name,'shop_id',s.id,'brand',b.name,'category',c.name),s.id,c.id
+            'shop',s.name,'shop_id',s.id,'brand',b.name,'category',c.name),p.category_id
          FROM products p JOIN shops s ON s.id=p.shop_id
          LEFT JOIN taxonomy b ON b.id=p.brand_id LEFT JOIN taxonomy c ON c.id=p.category_id
          WHERE p.id=? AND p.status='active' AND NOT s.suspended",
@@ -151,6 +151,9 @@ async fn product(State(app): State<App>, Path(id): Path<i64>, headers: HeaderMap
     .await?;
     let mut item: Value = serde_json::from_str(&raw).map_err(Error::internal)?;
     let similar = async {
+        let Some(category_id) = category_id else {
+            return Ok(Vec::new());
+        };
         let excluded = if app.recommendations.enabled() {
             let viewer = match User::optional(&headers, &app).await {
                 Ok(viewer) => viewer,
@@ -166,7 +169,7 @@ async fn product(State(app): State<App>, Path(id): Path<i64>, headers: HeaderMap
         } else {
             Vec::new()
         };
-        similar_products(&app.db, id, shop_id, category_id, &excluded).await
+        similar_products(&app.db, id, category_id, &excluded).await
     };
     let (variants, reviews, similar) =
         tokio::try_join!(variants(&app, id, false), reviews(&app, id), similar)?;
@@ -179,43 +182,20 @@ async fn product(State(app): State<App>, Path(id): Path<i64>, headers: HeaderMap
 async fn similar_products(
     db: &MySqlPool,
     id: i64,
-    shop_id: i64,
-    category_id: Option<i64>,
+    category_id: i64,
     excluded: &[i64],
 ) -> Result<Vec<Value>> {
-    // The newest eight rows from either index are sufficient to find the newest
-    // eight in their union. Fetch card details only after choosing those IDs.
-    let query = format!(
-        "WITH excluded AS (SELECT id FROM JSON_TABLE(?, '$[*]' COLUMNS(id BIGINT PATH '$')) ids)
-         {CARD_SELECT}
-         FROM (
-            SELECT id FROM (
-                (SELECT p.id FROM products p FORCE INDEX (shop_id)
-                 WHERE p.shop_id=? AND p.status='active' AND p.id<>?
-                   AND (SELECT s.suspended FROM shops s WHERE s.id=p.shop_id)=0
-                   AND p.id NOT IN (SELECT id FROM excluded)
-                 ORDER BY p.id DESC LIMIT 8)
-                UNION DISTINCT
-                (SELECT p.id FROM products p FORCE INDEX (product_category_status_id)
-                 WHERE p.category_id=? AND p.status='active' AND p.id<>?
-                   AND (SELECT s.suspended FROM shops s WHERE s.id=p.shop_id)=0
-                   AND p.id NOT IN (SELECT id FROM excluded)
-                 ORDER BY p.id DESC LIMIT 8)
-            ) candidates ORDER BY id DESC LIMIT 8
-         ) related STRAIGHT_JOIN products p FORCE INDEX (PRIMARY) ON p.id=related.id
-         JOIN shops s ON s.id=p.shop_id
-         {VISIBLE_CATALOG} ORDER BY p.id DESC"
-    );
-    decode_rows(
-        sqlx::query_scalar(sqlx::AssertSqlSafe(query))
-            .bind(json!(excluded).to_string())
-            .bind(shop_id)
-            .bind(id)
-            .bind(category_id)
-            .bind(id)
-            .fetch_all(db)
-            .await?,
-    )
+    let mut query = ordered_cards("product_category_status_id", CARD_SELECT);
+    query.push(" AND p.category_id=").push_bind(category_id);
+    query.push(" AND p.id<>").push_bind(id);
+    if !excluded.is_empty() {
+        query
+            .push(" AND p.id NOT IN (SELECT id FROM JSON_TABLE(")
+            .push_bind(json!(excluded).to_string())
+            .push(", '$[*]' COLUMNS(id BIGINT PATH '$')) ids)");
+    }
+    query.push(" ORDER BY p.id DESC LIMIT 8");
+    decode_rows(query.build_query_scalar().fetch_all(db).await?)
 }
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
