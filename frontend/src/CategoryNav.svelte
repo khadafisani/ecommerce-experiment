@@ -1,33 +1,21 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { ChevronDown, Headphones, House, LayoutGrid, Shirt, Sparkles, Volleyball } from '@lucide/svelte';
+  import { ChevronDown, LayoutGrid } from '@lucide/svelte';
   import { api, params } from './api';
+  import { categoryIcons, type CategoryShortcut } from './category-shortcuts';
   import TaxonomyBrowser from './TaxonomyBrowser.svelte';
 
   let { category, storefrontHome }: { category: string | null; storefrontHome: boolean } = $props();
 
-  const shortcutGroups = [
-    { icon: Headphones, names: ['Electronics', 'Computers & Tablets', 'Cell Phones & Accessories'] },
-    { icon: Shirt, names: ['Fashion', "Women's Clothing", "Men's Clothing"] },
-    { icon: House, names: ['Home & Living', 'Kitchen & Dining', 'Home Décor Products'] },
-    { icon: Sparkles, names: ['Beauty', 'Beauty & Personal Care'] },
-    { icon: Volleyball, names: ['Sports', 'Sports & Fitness', 'Sports & Outdoors'] }
-  ];
-
-  let names = $state.raw<string[]>([]);
+  let shortcuts = $state.raw<CategoryShortcut[]>([]);
   let open = $state(false);
   let picker: HTMLDetailsElement;
   let trigger: HTMLElement;
 
-  const shortcuts = $derived(shortcutGroups.flatMap(({ names: choices, icon }) => {
-    const name = choices.find(choice => names.includes(choice));
-    return name ? [{ icon, name }] : [];
-  }));
   async function loadShortcuts(signal: AbortSignal) {
-    const choices = shortcutGroups.flatMap(group => group.names).join('\n');
     try {
-      const { items } = await api<{ items: { name: string }[] }>('/categories' + params({ names: choices }), 'GET', undefined, true, signal);
-      if (!signal.aborted) names = items.map(item => item.name);
+      const { items } = await api<{ items: CategoryShortcut[] }>('/category-shortcuts', 'GET', undefined, false, signal);
+      if (!signal.aborted) shortcuts = items;
     } catch {
       // The category browser can still be opened if shortcuts are unavailable.
     }
@@ -79,9 +67,10 @@
 
     <div class="category-shortcuts">
       <a href="/" aria-current={storefrontHome ? 'page' : undefined}>All products</a>
-      {#each shortcuts as entry (entry.name)}
+      {#each shortcuts as entry (entry.category_id)}
+        {@const Icon = categoryIcons[entry.icon]?.component}
         <a href={categoryLink(entry.name)} aria-current={entry.name === category ? 'page' : undefined}>
-          <entry.icon size={16} />
+          {#if Icon}<Icon size={16} />{/if}
           {entry.name}
         </a>
       {/each}

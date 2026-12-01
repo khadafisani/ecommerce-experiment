@@ -34,7 +34,7 @@
     clearTimeout(timer);
     searchQueued = false;
     results.scrollTop = 0;
-    const filters = { kind, letter, q: search.trim() };
+    const filters = { kind: kind === 'brand' ? kind : null, letter, q: search.trim() };
     void pager.reset((cursor, signal) =>
       api('/categories' + params({ ...filters, cursor }), 'GET', undefined, true, signal)
     );

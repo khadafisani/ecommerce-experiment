@@ -1,6 +1,7 @@
 mod amazon_import;
 mod auth;
 mod catalog;
+mod category_shortcuts;
 mod commerce;
 mod embeddings;
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -431,6 +432,7 @@ async fn main() -> anyhow::Result<()> {
             "/api",
             auth::routes()
                 .merge(catalog::routes())
+                .merge(category_shortcuts::routes())
                 .merge(commerce::routes())
                 .merge(recommendations::routes())
                 .merge(operations::routes())

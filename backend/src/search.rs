@@ -108,7 +108,15 @@ impl Search {
         if let Ok(Err(error)) =
             tokio::time::timeout(Duration::from_millis(100), self.redis.cache(key, value)).await
         {
-            tracing::debug!(%error, "recommendation cache write failed");
+            tracing::debug!(%error, %key, "cache write failed");
+        }
+    }
+
+    pub(crate) async fn invalidate_cache(&self, key: &str) {
+        if let Ok(Err(error)) =
+            tokio::time::timeout(Duration::from_millis(100), self.redis.invalidate_cache(key)).await
+        {
+            tracing::debug!(%error, %key, "cache invalidation failed");
         }
     }
 }

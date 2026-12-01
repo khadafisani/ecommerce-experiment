@@ -9,6 +9,7 @@
   import RecordHistory from './RecordHistory.svelte';
   import ResponsiveImage from './ResponsiveImage.svelte';
   import TaxonomyBrowser from './TaxonomyBrowser.svelte';
+  import CategoryShortcutsEditor from './CategoryShortcutsEditor.svelte';
   import Fields, {type Field} from './Fields.svelte';
   let {portal,parts,account}: {portal:string;parts:string[];account:Row}=$props();
   let admin=$derived(portal==='admin');
@@ -28,11 +29,11 @@
   const searchDelay = 250;
   const pager = new CursorPager<Row & {id:number}>();
   let paged = $derived(!admin && !record && (section==='products'||section==='orders'));
-  const adminSections=['dashboard','products','taxonomy','reviews','users','shops','couriers','payments'];
+  const adminSections=['dashboard','products','taxonomy','category-shortcuts','reviews','users','shops','couriers','payments'];
   const shopSections=['dashboard','products','orders','team'];
-  const navigation:Record<string,string>={dashboard:'Overview',products:'Products',taxonomy:'Brands & categories',reviews:'Reviews',users:'Users',shops:'Shops',couriers:'Couriers',payments:'Manual payments',orders:'Orders',team:'Team'};
+  const navigation:Record<string,string>={dashboard:'Overview',products:'Products',taxonomy:'Brands & categories','category-shortcuts':'Category shortcuts',reviews:'Reviews',users:'Users',shops:'Shops',couriers:'Couriers',payments:'Manual payments',orders:'Orders',team:'Team'};
   const recordNames:Record<string,string>={products:'Product',taxonomy:'Taxonomy term',reviews:'Review',users:'User',shops:'Shop',couriers:'Courier',payments:'Checkout',orders:'Order',team:'Team member'};
-  let adminRecord=$derived(admin && record && section!=='dashboard' && adminSections.includes(section));
+  let adminRecord=$derived(admin && record && section!=='dashboard' && section!=='category-shortcuts' && adminSections.includes(section));
   let historyPath=$derived(base+'/'+section+'/'+record+'/history');
   const navIcons:Record<string,typeof Store>={dashboard:LayoutDashboard,products:Boxes,orders:ClipboardList,users:Users,team:Users,payments:Wallet};
   const statuses=['waiting_payment','waiting_shop','packing','delivery','completed','rejected','return_review','return_accepted','return_rejected','return_completed','cancelled'];
@@ -57,7 +58,7 @@
   async function load() {
     clearTimeout(searchTimer);
     loadController?.abort();
-    if(!admin&&!activeShop||admin&&!account.user.admin){loading=false;return;}
+    if(!admin&&!activeShop||admin&&(!account.user.admin||section==='category-shortcuts')){loading=false;return;}
     const controller = new AbortController();
     loadController = controller;
     const get = <T = Row>(path: string) => api<T>(path, 'GET', undefined, true, controller.signal);
@@ -240,7 +241,9 @@
     {#if paged&&pager.cursor===null&&pager.error}<p class="error" role="alert">{pager.error} <button onclick={()=>load()}>Retry</button></p>{/if}
     {#if (loading&&!Object.keys(data).length&&!rows.length) || (paged&&pager.loading&&!pager.items.length)}<p class="inline-empty">Loading…</p>{/if}
 
-    {#if adminRecord}
+    {#if admin && section==='category-shortcuts'}
+      <CategoryShortcutsEditor />
+    {:else if adminRecord}
       <RecordHistory path={historyPath} title={recordNames[section]+' history'} revision={historyRevision} actions={adminActions} anchor="record-history"/>
       {#if section==='products'}
         <RecordHistory path={historyPath} title="Variant history" kind="variants" revision={historyRevision}/>

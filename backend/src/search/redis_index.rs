@@ -222,6 +222,14 @@ impl Redis {
             .await?;
         Ok(())
     }
+
+    pub(super) async fn invalidate_cache(&self, key: &str) -> anyhow::Result<()> {
+        self.connection()
+            .await?
+            .del::<_, ()>(format!("{}:cache:{key}", self.prefix))
+            .await?;
+        Ok(())
+    }
 }
 
 fn targets(members: impl IntoIterator<Item = String>) -> Vec<String> {
