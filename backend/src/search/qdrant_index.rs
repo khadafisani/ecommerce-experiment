@@ -19,6 +19,7 @@ use crate::{Value, embeddings, setting};
 pub(super) const TEXT: &str = "search_text";
 const VECTOR_MEMORY: Memory = Memory::Cold;
 const HNSW_MEMORY: Memory = Memory::Cold;
+const FIELD_INDEX_TIMEOUT: Duration = Duration::from_secs(180);
 
 pub(super) fn connect() -> anyhow::Result<Qdrant> {
     Ok(
@@ -32,6 +33,15 @@ pub(super) fn connect() -> anyhow::Result<Qdrant> {
             .timeout(Duration::from_secs(15))
             .build()?,
     )
+}
+
+pub(super) async fn has_listing_text(client: &Qdrant, collection: &str) -> anyhow::Result<bool> {
+    let info = client
+        .collection_info(collection)
+        .await?
+        .result
+        .with_context(|| format!("Qdrant collection information missing for {collection}"))?;
+    Ok(info.payload_schema.contains_key(TEXT))
 }
 
 pub(super) async fn ensure(
@@ -75,31 +85,39 @@ pub(super) async fn ensure(
         {
             continue;
         }
-        client
-            .create_field_index(
-                CreateFieldIndexCollectionBuilder::new(collection, field, FieldType::Text)
-                    .field_index_params(TextIndexParams {
-                        tokenizer: TokenizerType::Word as i32,
-                        lowercase: Some(true),
-                        scoring: Some(TextScoringParams {
-                            r#type: TextScoringType::Bm25 as i32,
-                        }),
-                        ..Default::default()
-                    })
-                    .wait(true),
-            )
-            .await?;
+        let request = CreateFieldIndexCollectionBuilder::new(collection, field, FieldType::Text)
+            .field_index_params(TextIndexParams {
+                tokenizer: TokenizerType::Word as i32,
+                lowercase: Some(true),
+                scoring: Some(TextScoringParams {
+                    r#type: TextScoringType::Bm25 as i32,
+                }),
+                ..Default::default()
+            });
+        create_field_index(client, request, collection, field).await?;
     }
     for &field in integer_fields {
         if !info.payload_schema.contains_key(field) {
-            client
-                .create_field_index(
-                    CreateFieldIndexCollectionBuilder::new(collection, field, FieldType::Integer)
-                        .wait(true),
-                )
-                .await?;
+            let request =
+                CreateFieldIndexCollectionBuilder::new(collection, field, FieldType::Integer);
+            create_field_index(client, request, collection, field).await?;
         }
     }
+    Ok(())
+}
+
+async fn create_field_index(
+    client: &Qdrant,
+    request: CreateFieldIndexCollectionBuilder,
+    collection: &str,
+    field: &str,
+) -> anyhow::Result<()> {
+    let mut config = client.config.clone();
+    config.timeout = FIELD_INDEX_TIMEOUT;
+    Qdrant::new(config)?
+        .create_field_index(request.wait(true).timeout(FIELD_INDEX_TIMEOUT.as_secs()))
+        .await
+        .with_context(|| format!("building Qdrant field index {collection}.{field}"))?;
     Ok(())
 }
 

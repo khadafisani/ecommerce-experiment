@@ -4,9 +4,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{MySql, MySqlConnection, MySqlPool, QueryBuilder};
 
+use crate::{Value, embeddings, json};
+
 use super::{
     Search, canonical,
     extractor::{Extractor, Task},
+    meili,
 };
 
 const MAX_ALIASES: usize = 5;
@@ -31,6 +34,23 @@ fn digit_runs(value: &str) -> impl Iterator<Item = &str> {
     value
         .split(|ch: char| !ch.is_ascii_digit())
         .filter(|part| !part.is_empty())
+}
+
+pub(super) fn numeric_prefix_matches(query: &str, phrase: &str) -> bool {
+    let mut candidates = digit_runs(phrase);
+    let ends_in_digit = query.ends_with(|ch: char| ch.is_ascii_digit());
+    let mut query = digit_runs(query).peekable();
+    while let Some(number) = query.next() {
+        let Some(candidate) = candidates.next() else {
+            return false;
+        };
+        if candidate != number
+            && !(ends_in_digit && query.peek().is_none() && candidate.starts_with(number))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 pub(super) async fn record(db: &MySqlPool, value: &str) -> anyhow::Result<()> {
@@ -66,15 +86,126 @@ pub(super) fn compact_phrase(phrase: &str) -> bool {
         && phrase.split_whitespace().count() <= MAX_SUGGESTION_WORDS
 }
 
-pub(super) async fn suggest(search: &Search, query: &str) -> anyhow::Result<Vec<Hit>> {
-    Ok(search
-        .redis
-        .suggest("keywords", query, 12)
+fn settings() -> Value {
+    json!({
+        "searchableAttributes":["phrase","aliases"],
+        "filterableAttributes":["phrase","aliases"],
+        "rankingRules":["words","typo","proximity","attribute","sort","exactness","demand:desc"],
+        "typoTolerance":{"disableOnNumbers":true,"minWordSizeForTypos":{"oneTypo":4}},
+    })
+}
+
+pub(super) async fn ensure_index(
+    conn: &mut MySqlConnection,
+    search: &Search,
+) -> anyhow::Result<()> {
+    let mut desired = settings();
+    let current = search.meili.index_settings(&search.keywords).await?;
+    if let Some(current) = current {
+        if meili::contains_settings(&current, &desired) {
+            return Ok(());
+        }
+    } else {
+        sqlx::query("UPDATE search_keyword_terms SET dirty=TRUE")
+            .execute(conn)
+            .await?;
+        desired["embedders"] = embedder_settings()["embedders"].clone();
+    }
+    search.meili.configure(&search.keywords, &desired).await
+}
+
+fn embedder_settings() -> Value {
+    json!({"embedders":{embeddings::MODEL:{
+        "source":"userProvided","dimensions":embeddings::DIMENSIONS,
+    }}})
+}
+
+pub(super) async fn ensure_embedder(search: &Search) -> anyhow::Result<()> {
+    let desired = embedder_settings();
+    if search
+        .meili
+        .needs_settings(&search.keywords, &desired)
         .await?
+    {
+        tracing::info!(index = %search.keywords, "preparing existing keywords for embeddings");
+        search
+            .meili
+            .prepare_user_vectors(&search.keywords, embeddings::MODEL)
+            .await?;
+        search.meili.configure(&search.keywords, &desired).await?;
+        tracing::info!(index = %search.keywords, "keyword embedder ready");
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct Suggestion {
+    phrase: String,
+    aliases: Vec<String>,
+}
+
+async fn matches(search: &Search, query: &str, limit: usize) -> anyhow::Result<Vec<String>> {
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+    let hits: Vec<Suggestion> = search
+        .meili
+        .search(&search.keywords, meili::text_query(query, limit, true))
+        .await?;
+    let mut phrases: Vec<_> = hits
         .into_iter()
-        .filter(|phrase| compact_phrase(phrase))
+        .filter_map(|hit| {
+            if !numeric_prefix_matches(query, &hit.phrase) {
+                return None;
+            }
+            let prefix = hit.phrase.starts_with(query)
+                || hit.aliases.iter().any(|alias| alias.starts_with(query));
+            Some((hit.phrase, prefix))
+        })
+        .collect();
+    phrases.sort_by_key(|(_, prefix)| !prefix);
+    Ok(phrases.into_iter().map(|(phrase, _)| phrase).collect())
+}
+
+pub(super) async fn suggest(search: &Search, query: &str) -> anyhow::Result<Vec<Hit>> {
+    let phrases = matches(search, query, 18).await?;
+    if phrases.is_empty()
+        && search.hybrid
+        && compact_phrase(query)
+        && query.split_whitespace().count() >= 2
+        && let Ok(Ok(hits)) = tokio::time::timeout(
+            Duration::from_millis(650),
+            semantic_suggestions(search, query),
+        )
+        .await
+    {
+        return Ok(hits);
+    }
+    Ok(phrases
+        .into_iter()
         .take(6)
         .map(|phrase| Hit { phrase })
+        .collect())
+}
+
+async fn semantic_suggestions(search: &Search, query: &str) -> anyhow::Result<Vec<Hit>> {
+    let Some(vector) = search.embedder.query(query).await else {
+        return Ok(Vec::new());
+    };
+    let hits: Vec<Hit> = search
+        .meili
+        .search(
+            &search.keywords,
+            json!({
+                "vector":vector,"hybrid":{"embedder":embeddings::MODEL,"semanticRatio":1.0},
+            "rankingScoreThreshold":0.90,"limit":12,"attributesToRetrieve":["phrase"],
+            }),
+        )
+        .await?;
+    Ok(hits
+        .into_iter()
+        .filter(|hit| numeric_prefix_matches(query, &hit.phrase))
+        .take(3)
         .collect())
 }
 
@@ -83,15 +214,23 @@ pub(super) async fn correction(search: &Search, query: &str) -> Option<String> {
     if !compact_phrase(&normalized) {
         return None;
     }
-    let hits = tokio::time::timeout(
+    let filter = format!("phrase = {0} OR aliases = {0}", json!(normalized));
+    let hits: Vec<Hit> = tokio::time::timeout(
         Duration::from_millis(250),
-        search.redis.exact("keywords", &normalized, 2),
+        search.meili.search(
+            &search.keywords,
+            json!({
+                "filter":filter,"limit":2,"attributesToRetrieve":["phrase"],
+            }),
+        ),
     )
     .await
     .ok()?
     .ok()?;
     match hits.as_slice() {
-        [phrase] if *phrase != normalized && compact_phrase(phrase) => Some(phrase.clone()),
+        [hit] if hit.phrase != normalized && compact_phrase(&hit.phrase) => {
+            Some(hit.phrase.clone())
+        }
         _ => None,
     }
 }
@@ -118,14 +257,11 @@ async fn candidates(search: &Search, value: &str) -> Vec<String> {
 }
 
 async fn catalog_matches(search: &Search, value: &str) -> Vec<String> {
-    tokio::time::timeout(
-        Duration::from_millis(250),
-        search.redis.suggest("keywords", value, 18),
-    )
-    .await
-    .ok()
-    .and_then(Result::ok)
-    .unwrap_or_default()
+    tokio::time::timeout(Duration::from_millis(250), matches(search, value, 18))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default()
 }
 
 fn dictionary_correction(raw: &str, candidates: &[String]) -> Option<String> {
@@ -389,11 +525,48 @@ struct KeywordDocument {
     demand: u64,
     aliases: sqlx::types::Json<Vec<Alias>>,
     active: bool,
+    embedding_zstd: Option<Vec<u8>>,
+}
+
+pub(super) async fn embed_pending(
+    conn: &mut MySqlConnection,
+    search: &Search,
+) -> anyhow::Result<bool> {
+    // Keep the pending-index scan ordered and make each catalog check a point lookup.
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT k.id,k.phrase FROM search_keyword_terms k FORCE INDEX (keyword_embedding_pending)
+         WHERE k.needs_embedding=TRUE AND (
+             SELECT 1 FROM search_catalog_sources s WHERE s.keyword_id=k.id LIMIT 1
+         )=1 ORDER BY k.id LIMIT 32",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    if rows.is_empty() {
+        return Ok(false);
+    }
+    let passages = rows
+        .iter()
+        .map(|(_, phrase)| format!("passage: {phrase}"))
+        .collect();
+    let Some(vectors) = search.embedder.background_batch(passages).await? else {
+        return Ok(false);
+    };
+    let mut compressor = embeddings::storage::compressor()?;
+    let mut tx = sqlx::Connection::begin(conn).await?;
+    for ((id, _), vector) in rows.into_iter().zip(vectors) {
+        sqlx::query("UPDATE search_keyword_terms SET embedding_zstd=?,dirty=TRUE WHERE id=?")
+            .bind(embeddings::storage::encode(&mut compressor, &vector)?)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(true)
 }
 
 pub(super) async fn publish(conn: &mut MySqlConnection, search: &Search) -> anyhow::Result<bool> {
     let rows: Vec<KeywordDocument> = sqlx::query_as(
-        "SELECT k.id,k.phrase,k.demand,k.aliases,
+        "SELECT k.id,k.phrase,k.demand,k.aliases,k.embedding_zstd,
          EXISTS(SELECT 1 FROM search_catalog_sources s WHERE s.keyword_id=k.id) active
          FROM search_keyword_terms k WHERE k.dirty=TRUE ORDER BY k.id LIMIT 256",
     )
@@ -403,30 +576,35 @@ pub(super) async fn publish(conn: &mut MySqlConnection, search: &Search) -> anyh
         return Ok(false);
     }
 
-    let updates = rows
-        .iter()
-        .map(|row| {
-            let mut entries = Vec::new();
-            if row.active && compact_phrase(&row.phrase) {
-                entries.push((
-                    row.phrase.clone(),
-                    row.phrase.clone(),
-                    row.demand.saturating_add(1),
-                ));
-                for alias in &row.aliases.0 {
-                    if alias.phrase != row.phrase && compact_phrase(&alias.phrase) {
-                        entries.push((
-                            alias.phrase.clone(),
-                            row.phrase.clone(),
-                            alias.submissions.saturating_add(1),
-                        ));
-                    }
-                }
-            }
-            (row.id.clone(), entries)
-        })
-        .collect::<Vec<_>>();
-    search.redis.publish("keywords", &updates).await?;
+    let mut documents = Vec::new();
+    let mut removed = Vec::new();
+    let mut decoder = zstd::bulk::Decompressor::new()?;
+    for row in &rows {
+        if row.active && compact_phrase(&row.phrase) {
+            let aliases: Vec<_> = row
+                .aliases
+                .0
+                .iter()
+                .filter(|alias| alias.phrase != row.phrase && compact_phrase(&alias.phrase))
+                .map(|alias| &alias.phrase)
+                .collect();
+            let mut document =
+                json!({"id":row.id,"phrase":row.phrase,"demand":row.demand,"aliases":aliases});
+            let embedding =
+                embeddings::storage::restore(&mut decoder, row.embedding_zstd.as_deref(), None)?;
+            document["_vectors"] = json!({embeddings::MODEL:{
+                "embeddings":embedding.map(|vector| vec![vector]).unwrap_or_default(),
+                "regenerate":false,
+            }});
+            documents.push(document);
+        } else {
+            removed.push(json!(row.id));
+        }
+    }
+    search
+        .meili
+        .publish(&search.keywords, documents, removed)
+        .await?;
 
     // A bound ID list lets MariaDB use the primary key for this batch.
     let mut update =
@@ -443,6 +621,16 @@ pub(super) async fn publish(conn: &mut MySqlConnection, search: &Search) -> anyh
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fuzzy_autocomplete_preserves_numeric_model_details() {
+        assert!(numeric_prefix_matches("iphon 15", "iphone 15 pro max"));
+        assert!(numeric_prefix_matches("iphone 1", "iphone 15"));
+        assert!(numeric_prefix_matches("iphone 15 25", "iphone 15 256gb"));
+        assert!(!numeric_prefix_matches("iphone 15", "iphone 16"));
+        assert!(!numeric_prefix_matches("iphone 15 pro", "iphone 150 pro"));
+        assert!(!numeric_prefix_matches("iphone 15 256", "iphone 16 256"));
+    }
 
     #[test]
     fn typo_correction_preserves_product_details() {

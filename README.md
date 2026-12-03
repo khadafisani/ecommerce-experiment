@@ -18,7 +18,7 @@ A compact Indonesian marketplace with a Svelte storefront and separate merchant 
 | Bun 1.4.5          | Use Bun to install frontend dependencies and run Vite. [Bun downloads](https://bun.com/), [v1.4.5 release](https://github.com/oven-sh/bun/releases/tag/bun-v1.4.5)                                                                                      |
 | MariaDB 12.3.4     | Choose the server package for your platform. On Windows, the MSI can install MariaDB as a service. Set a root password and enable TCP/IP on port `3306` during setup. [Download MariaDB](https://mariadb.org/download/?t=mariadb&p=mariadb&r=12.3.4)    |
 | Qdrant 1.20.2 | Run the Qdrant server with REST port `6333` and gRPC port `6334`. The backend connects over gRPC. [Qdrant releases](https://github.com/qdrant/qdrant/releases/tag/v1.20.2) |
-| Redis 8.2.11 | Run Redis with Search support on port `6379`. RedisInsight on port `5540` is an optional development tool. [Redis Search](https://redis.io/docs/latest/develop/ai/search-and-query/) |
+| Meilisearch 1.59.0 | Run the native executable on port `7700` or use `getmeili/meilisearch:v1.59.0`. [Meilisearch v1.59.0](https://github.com/meilisearch/meilisearch/releases/tag/v1.59.0) |
 
 To clone the repository and enter the project root, run the following commands.
 
@@ -27,9 +27,15 @@ git clone https://github.com/khadafisani/ecommerce-experiment.git
 cd ecommerce-experiment
 ```
 
-### 2. Start MariaDB, Qdrant, and Redis
+### 2. Start MariaDB, Qdrant, and Meilisearch
 
-Start MariaDB on `127.0.0.1:3306`, Qdrant on `127.0.0.1:6333` and `127.0.0.1:6334`, and Redis on `127.0.0.1:6379`. Check Qdrant's [readiness endpoint](http://127.0.0.1:6333/readyz) and use `redis-cli COMMAND INFO FT.SUGGET` to verify Redis Search is available.
+Start MariaDB on `127.0.0.1:3306` and Qdrant on `127.0.0.1:6333` and `127.0.0.1:6334`. On Windows, start the Meilisearch executable from a directory where it can persist its data.
+
+```powershell
+.\meilisearch-windows-amd64.exe --http-addr 127.0.0.1:7700 --max-indexing-memory 512MiB --max-indexing-threads 2
+```
+
+The indexing memory option sets the indexer's working memory budget. Process memory also includes search and memory-mapped data. Verify that the services are ready. [Meilisearch health](http://127.0.0.1:7700/health), [Qdrant readiness](http://127.0.0.1:6333/readyz)
 
 ### 3. Configure and start the backend
 
@@ -46,7 +52,7 @@ Edit `backend/.env` before starting the API.
 - Set `DATABASE_POOL_MAX_CONNECTIONS` to the maximum number of MariaDB connections per backend process. It defaults to `100`.
 - Set `JWT_SECRET` to a randomly generated value of at least 32 bytes. Run `[guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')` in PowerShell and paste the result into `.env`.
 - Set `APP_URL` to the exact storefront origin, including any port. Outside loopback development it must use HTTPS. Browser writes are checked against this origin and JWTs use HttpOnly cookies.
-- Set `QDRANT_GRPC_URL=http://127.0.0.1:6334` and `REDIS_URL=redis://127.0.0.1:6379/` for the local services. Set `QDRANT_API_KEY` when Qdrant requires authentication. Give each MariaDB catalog its own `SEARCH_NAMESPACE` when sharing Qdrant or Redis. Use the same namespace across replicas of one catalog.
+- Set `MEILI_URL=http://127.0.0.1:7700` and `QDRANT_GRPC_URL=http://127.0.0.1:6334`. If authentication is enabled, set `MEILI_KEY` to a backend key with index creation, search, settings, document write and delete, and task read permissions. Set `QDRANT_API_KEY` to the Qdrant key. Give each MariaDB catalog its own `SEARCH_NAMESPACE`. Use the same namespace across replicas of one catalog.
 - To seed an administrator, set both `ADMIN_EMAIL` and `ADMIN_PASSWORD`. For a sample storefront, set `DEMO_CATALOG=true`. Set `MANUAL_PAYMENT_INSTRUCTIONS` if you want custom instructions shown to buyers after ordering.
 
 Run `cargo run` from `backend/`. Startup creates the database if needed, applies migrations, and prepares the search indexes before the API starts listening on `127.0.0.1:8080`. Wait for the `Tosca Market ready` log message.
@@ -75,7 +81,7 @@ cargo run -- --seed-test
 
 If the API is already running on Windows, use `cargo run --target-dir target/seed-tool -- --seed-test` to build the seed command separately.
 
-The seed adds 24 shops, 768 products, 2,304 variants, 240 buyers, 48 shop employees, and 10,000 checkouts. Purchase dates span about four years, with more activity in recent months. Seeded listings display product initials in place of fixture photos. The original checkout scenarios, tracking, reviews, returns, notifications, and moderation queues are included. An existing 1,800-checkout seed receives 8,200 additional checkouts. Reruns reuse the same two batches and queue a refresh of their Qdrant and Redis projections.
+The seed adds 24 shops, 768 products, 2,304 variants, 240 buyers, 48 shop employees, and 10,000 checkouts. Purchase dates span about four years, with more activity in recent months. Seeded listings display product initials in place of fixture photos. The original checkout scenarios, tracking, reviews, returns, notifications, and moderation queues are included. An existing 1,800-checkout seed receives 8,200 additional checkouts. Reruns reuse the same two batches and queue a refresh of their Meilisearch and Qdrant projections.
 
 Set `ALLOW_TEST_ACCOUNTS=true` only on the isolated local development backend to sign in to fixture accounts with `ToscaTest2026!`. Fixture sign-in and existing fixture sessions are disabled by default.
 
@@ -116,9 +122,10 @@ MariaDB stores new listing and canonical product embeddings as Zstandard-compres
 ## Search indexes
 
 - On Windows x64, the backend runs Fastino GLiNER in-process by default. Other platforms use the configured HTTP extraction endpoint.
-- Redis completes compact phrases from active product and variant names. Exact prefixes have priority, and fuzzy prefixes and validated aliases handle typos. Submitted queries reuse the dictionary for corrections and preserve model numbers and offer details. Autocomplete does not record typed queries.
-- Qdrant stores listing, shop, and canonical product search projections. MariaDB remains the source for live visibility, price, and same-variant storage and condition checks. Edits, deletes, and stock changes flow through durable MariaDB queues. During a Redis outage, submitted search can keep using Qdrant and recommendation fallbacks can read MariaDB.
-- Listings and canonical products use the `cold` memory tier for both Qdrant `turbo8` vectors and HNSW graphs. Qdrant reads graph pages on demand, so initial vector searches can be slower. The backend updates existing `_v2` collections in place, and Qdrant applies the settings as it optimizes segments in the background. When upgrading from the `_v1` collections, stop the previous backend and let startup or `--prepare-search` build the `_v2` collections from MariaDB. The old collections still occupy disk and memory until retired.
+- Meilisearch stores compact keyword phrases, validated aliases, and shop names for autocomplete. It prioritizes prefixes, allows one typo from four characters, and preserves numeric model details. With `SEMANTIC_SEARCH_ENABLED=true`, the background worker upgrades existing keyword documents and backfills one E5 embedding per indexed phrase. Multiword queries can use these embeddings when lexical autocomplete returns no matches.
+- Qdrant handles submitted searches across listing, shop, and canonical product projections. When semantic search is enabled, it can use canonical E5 vectors for weak lexical matches. Qdrant also serves recommendations. Its vectors and HNSW graphs use the `cold` memory tier with `turbo8` vector storage.
+- MariaDB is the source of truth for visibility, price, and same-variant storage and condition checks. Background workers publish the MariaDB outbox and acknowledge changes after the destination confirms the write.
+- Moka caches recommendation IDs and category shortcuts in each backend process with a 60-second TTL and an 8 MiB serialized-entry budget. Category shortcut writes invalidate the local cache immediately. Other replicas see the update when their cached copies expire.
 
 ### Run Fastino on Intel Arc
 
@@ -156,7 +163,6 @@ The GPU requirements pin PyTorch 2.14.1 because 2.15.0 has an indexing regressio
 
 ### Migrate an existing catalog
 
-1. Stop the backend that writes to the Meilisearch indexes. Keep its release, configuration, and Meilisearch data available for rollback.
-2. Set the Qdrant and Redis endpoints and namespace, then run `cargo run --release -- --prepare-search` from `backend/`. This applies migrations and rebuilds the search projections from MariaDB. Existing valid vectors are copied. Local embeddings and GLiNER continue filling missing entries once the backend runs.
-3. Verify collection and dictionary counts and check representative search terms, then run the new backend with semantic search and recommendations enabled. Large catalogs report progress in the backend logs.
-4. To roll back after new catalog writes, build the previous backend source with migration `0017_qdrant_redis_search.sql` included so it recognizes the database schema version. Requeue all products and shops in `search_sync_jobs` and set `dirty=TRUE` for all canonical products and keyword terms. Start the previous backend with its original search configuration and verify the rebuilt search results before reopening traffic.
+1. Stop the previous backend and set the Meilisearch endpoint, key, and namespace in `backend/.env`.
+2. Run `cargo run --release --locked -- --prepare-search` from `backend/`. This applies migrations and populates `<namespace>_search_keywords_v1` and `<namespace>_search_shops_v1` in Meilisearch, along with the listing, shop, and canonical product collections in Qdrant. The backend reuses valid stored embeddings and drains pending extraction and embedding jobs after startup.
+3. Start the backend and verify keyword and shop suggestions while typing and product and shop results after submitting a query.

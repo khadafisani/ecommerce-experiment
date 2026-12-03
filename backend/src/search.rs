@@ -2,6 +2,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use anyhow::Context;
 use axum::extract::{Query, State};
+use moka::future::Cache;
 use qdrant_client::{Qdrant, qdrant::ScrollPointsBuilder};
 use serde::Deserialize;
 use sqlx::{Connection, MySqlConnection, MySqlPool, QueryBuilder};
@@ -13,17 +14,17 @@ mod extractor;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod gliner;
 mod keywords;
+mod meili;
 pub(crate) mod qdrant_index;
-mod redis_index;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 const INDEX_CHECK_INTERVAL: Duration = Duration::from_secs(15);
 const STARTUP_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 const BATCH_SIZE: u32 = 2048;
+const CACHE_BYTES: u64 = 8 * 1024 * 1024;
 
 const LISTINGS: IndexDefinition = IndexDefinition {
     kind: "product",
-    suggestions: "listings",
     enqueue: "INSERT INTO search_sync_jobs(entity_type,entity_id)
         SELECT 'product',id FROM products WHERE TRUE
         ON DUPLICATE KEY UPDATE revision=revision+1,updated_at=CURRENT_TIMESTAMP(6)",
@@ -48,7 +49,6 @@ const LISTINGS: IndexDefinition = IndexDefinition {
 
 const SHOPS: IndexDefinition = IndexDefinition {
     kind: "shop",
-    suggestions: "shops",
     enqueue: "INSERT INTO search_sync_jobs(entity_type,entity_id)
         SELECT 'shop',id FROM shops WHERE TRUE
         ON DUPLICATE KEY UPDATE revision=revision+1,updated_at=CURRENT_TIMESTAMP(6)",
@@ -64,8 +64,11 @@ pub struct Search {
     pub(crate) qdrant: Arc<Qdrant>,
     pub(crate) products: String,
     shops: String,
+    shop_suggestions: String,
     canonical: String,
-    redis: redis_index::Redis,
+    keywords: String,
+    meili: meili::Meili,
+    cache: Cache<String, Arc<[u8]>>,
     hybrid: bool,
     embedder: embeddings::Embedder,
     query_logging: Arc<tokio::sync::Semaphore>,
@@ -85,8 +88,17 @@ impl Search {
             qdrant: Arc::new(qdrant_index::connect()?),
             products: format!("{namespace}_listings_v2"),
             shops: format!("{namespace}_shops_v1"),
+            shop_suggestions: format!("{namespace}_search_shops_v1"),
             canonical: format!("{namespace}_canonical_v2"),
-            redis: redis_index::Redis::new(&namespace)?,
+            keywords: format!("{namespace}_search_keywords_v1"),
+            meili: meili::Meili::new()?,
+            cache: Cache::builder()
+                .max_capacity(CACHE_BYTES)
+                .time_to_live(Duration::from_secs(60))
+                .weigher(|key: &String, value: &Arc<[u8]>| {
+                    u32::try_from(key.len().saturating_add(value.len())).unwrap_or(u32::MAX)
+                })
+                .build(),
             hybrid,
             embedder,
             query_logging: Arc::new(tokio::sync::Semaphore::new(32)),
@@ -98,26 +110,21 @@ impl Search {
     }
 
     pub(crate) async fn cached<T: serde::de::DeserializeOwned>(&self, key: &str) -> Option<T> {
-        tokio::time::timeout(Duration::from_millis(100), self.redis.cached(key))
-            .await
-            .ok()
-            .flatten()
+        serde_json::from_slice(&self.cache.get(key).await?).ok()
     }
 
     pub(crate) async fn cache(&self, key: &str, value: &impl serde::Serialize) {
-        if let Ok(Err(error)) =
-            tokio::time::timeout(Duration::from_millis(100), self.redis.cache(key, value)).await
-        {
-            tracing::debug!(%error, %key, "cache write failed");
+        match serde_json::to_vec(value) {
+            Ok(bytes) if bytes.len().saturating_add(key.len()) <= CACHE_BYTES as usize => {
+                self.cache.insert(key.to_owned(), bytes.into()).await;
+            }
+            Ok(_) => {}
+            Err(error) => tracing::debug!(%error, %key, "cache serialization failed"),
         }
     }
 
     pub(crate) async fn invalidate_cache(&self, key: &str) {
-        if let Ok(Err(error)) =
-            tokio::time::timeout(Duration::from_millis(100), self.redis.invalidate_cache(key)).await
-        {
-            tracing::debug!(%error, %key, "cache invalidation failed");
-        }
+        self.cache.invalidate(key).await;
     }
 }
 
@@ -165,26 +172,20 @@ pub async fn query(State(app): State<App>, Query(options): Query<SearchQuery>) -
             .map_err(unavailable)
     };
     let products = async {
-        let mut correction = keywords::correction(search, q).await;
-        let term = correction.as_deref().unwrap_or(q);
         let mut canonical = Vec::new();
-        match canonical::hits(search, &app.db, term, correction.is_none()).await {
-            Ok((hits, hint)) => {
-                canonical = canonical::offers(&app.db, hits, hint.as_deref().unwrap_or(term))
+        match canonical::hits(search, &app.db, q).await {
+            Ok(hits) => {
+                canonical = canonical::offers(&app.db, hits, q)
                     .await
                     .map_err(unavailable)?;
-                if !canonical.is_empty() && hint.is_some() {
-                    correction = hint;
-                }
             }
             Err(error) => {
-                tracing::debug!(%error, "canonical search unavailable; using listing keywords")
+                tracing::debug!(%error, "canonical search unavailable; using listing keywords");
             }
         }
         let mut fallback = Vec::new();
         if canonical.is_empty() {
-            let term = correction.as_deref().unwrap_or(q);
-            let filters = canonical::offer_filters(term);
+            let filters = canonical::offer_filters(q);
             let ids = search
                 .lexical_ids(
                     &search.products,
@@ -196,38 +197,34 @@ pub async fn query(State(app): State<App>, Query(options): Query<SearchQuery>) -
                 .await
                 .map_err(unavailable)?;
             if filters.constrained() {
-                canonical = canonical::listing_offers(&app.db, &ids, term)
+                canonical = canonical::listing_offers(&app.db, &ids, q)
                     .await
                     .map_err(unavailable)?;
             } else {
                 fallback = ids;
             }
         }
-        Ok((canonical, fallback, correction))
+        Ok((canonical, fallback))
     };
-    let ((canonical, fallback, corrected), shops) =
-        tokio::time::timeout(Duration::from_secs(3), async {
-            tokio::try_join!(products, shops)
-        })
-        .await
-        .map_err(unavailable)??;
+    let ((canonical, fallback), shops) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::try_join!(products, shops)
+    })
+    .await
+    .map_err(unavailable)??;
     let Json(mut response) = visible_hits(&app.db, &fallback, &shops).await?;
     if !canonical.is_empty() {
         response["items"] = json!(canonical);
     }
     response["keywords"] = json!([]);
-    if let Some(corrected) = corrected {
-        response["corrected_query"] = json!(corrected);
-    }
     Ok(Json(response))
 }
 
 async fn autocomplete(app: &App, query: &str) -> Result {
-    let normalized = keywords::normalize(query);
     let search = &app.search;
+    let normalized = keywords::normalize(query);
     let (mut suggestions, shops) = tokio::try_join!(
         keywords::suggest(search, &normalized),
-        search.redis.suggest("shops", &normalized, 8),
+        shop_suggestion_ids(search, &normalized),
     )
     .map_err(unavailable)?;
     if suggestions.is_empty() {
@@ -235,16 +232,35 @@ async fn autocomplete(app: &App, query: &str) -> Result {
             phrase: query.to_owned(),
         });
     }
-    let Json(mut response) = visible_hits(&app.db, &[], &suggestion_ids(shops)).await?;
+    let Json(mut response) = visible_hits(&app.db, &[], &shops).await?;
     response["keywords"] = json!(suggestions);
     Ok(Json(response))
 }
 
-fn suggestion_ids(ids: Vec<String>) -> Vec<i64> {
-    ids.into_iter()
-        .filter_map(|id| id.parse().ok())
-        .take(24)
-        .collect()
+async fn shop_suggestion_ids(search: &Search, query: &str) -> anyhow::Result<Vec<i64>> {
+    #[derive(Deserialize)]
+    struct Shop {
+        id: i64,
+        name: String,
+    }
+
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+    let hits: Vec<Shop> = search
+        .meili
+        .search(&search.shop_suggestions, meili::text_query(query, 24, true))
+        .await?;
+    let mut matches: Vec<_> = hits
+        .into_iter()
+        .filter_map(|hit| {
+            let name = keywords::normalize(&hit.name);
+            keywords::numeric_prefix_matches(query, &name)
+                .then_some((hit.id, name.starts_with(query)))
+        })
+        .collect();
+    matches.sort_by_key(|(_, prefix)| !prefix);
+    Ok(matches.into_iter().map(|(id, _)| id).take(8).collect())
 }
 
 pub(super) async fn visible_hits(db: &MySqlPool, products: &[i64], shops: &[i64]) -> Result {
@@ -367,7 +383,6 @@ fn unavailable(error: impl std::fmt::Display) -> Error {
 
 struct IndexDefinition {
     kind: &'static str,
-    suggestions: &'static str,
     enqueue: &'static str,
     select_jobs: &'static str,
 }
@@ -406,12 +421,26 @@ async fn try_lock(conn: &mut MySqlConnection) -> anyhow::Result<bool> {
 async fn ensure_indexes(search: &Search, conn: &mut MySqlConnection) -> anyhow::Result<()> {
     for (collection, definition) in search.indexes() {
         let qdrant_ready = search.qdrant.collection_exists(collection).await?;
-        let redis_ready = search.redis.ready(definition.suggestions).await?;
-        if !qdrant_ready || !redis_ready {
+        let product = definition.kind == "product";
+        let shop_settings = shop_suggestion_settings();
+        let needs_shop_settings = !product
+            && search
+                .meili
+                .needs_settings(&search.shop_suggestions, &shop_settings)
+                .await?;
+        // A previous writer may have removed listing text during the Meilisearch cutover.
+        let needs_backfill = !qdrant_ready
+            || (product && !qdrant_index::has_listing_text(&search.qdrant, collection).await?);
+        if needs_backfill || needs_shop_settings {
             tracing::info!(%collection, "queuing catalog search backfill");
             sqlx::query(definition.enqueue).execute(&mut *conn).await?;
         }
-        let product = definition.kind == "product";
+        if needs_shop_settings {
+            search
+                .meili
+                .configure(&search.shop_suggestions, &shop_settings)
+                .await?;
+        }
         let text_fields: &[&str] = if product {
             &["name", qdrant_index::TEXT]
         } else {
@@ -437,11 +466,12 @@ async fn ensure_indexes(search: &Search, conn: &mut MySqlConnection) -> anyhow::
             integer_fields,
         )
         .await?;
-        if !redis_ready {
-            search.redis.publish(definition.suggestions, &[]).await?;
-        }
     }
     Ok(())
+}
+
+fn shop_suggestion_settings() -> Value {
+    json!({"searchableAttributes":["name"],"typoTolerance":{"disableOnNumbers":true,"minWordSizeForTypos":{"oneTypo":4}}})
 }
 
 async fn publish_batch(
@@ -459,32 +489,25 @@ async fn publish_batch(
     }
     let mut points = Vec::new();
     let mut removed = Vec::new();
-    let mut suggestions = Vec::new();
     let mut active = Vec::new();
+    let mut shop_documents = Vec::new();
+    let mut removed_shops = Vec::new();
     let product = definition.kind == "product";
     let mut decoder = zstd::bulk::Decompressor::new()?;
     for job in &jobs {
         let id = u64::try_from(job.entity_id)?;
-        let mut entries = Vec::new();
         if let Some(document) = &job.document {
             let mut document: Value = serde_json::from_str(document)?;
-            let fields: Vec<_> = ["name", "brand", "category"]
-                .into_iter()
-                .filter_map(|key| document[key].as_str())
-                .map(keywords::normalize)
-                .collect();
             if product {
+                let fields: Vec<_> = ["name", "brand", "category"]
+                    .into_iter()
+                    .filter_map(|key| document[key].as_str())
+                    .map(keywords::normalize)
+                    .collect();
                 document[qdrant_index::TEXT] = json!(fields.join(" "));
                 active.push(job.entity_id);
-            }
-            let target = job.entity_id.to_string();
-            for phrase in fields
-                .into_iter()
-                .filter(|phrase| keywords::compact_phrase(phrase))
-            {
-                if !entries.iter().any(|(seen, _, _)| seen == &phrase) {
-                    entries.push((phrase, target.clone(), id.max(1)));
-                }
+            } else {
+                shop_documents.push(document.clone());
             }
             points.push(qdrant_index::point(
                 id.into(),
@@ -493,8 +516,10 @@ async fn publish_batch(
             )?);
         } else {
             removed.push(id.into());
+            if !product {
+                removed_shops.push(json!(job.entity_id));
+            }
         }
-        suggestions.push((job.entity_id.to_string(), entries));
     }
     if product {
         if !active.is_empty() {
@@ -508,10 +533,13 @@ async fn publish_batch(
              ON DUPLICATE KEY UPDATE revision=revision+1,updated_at=CURRENT_TIMESTAMP(6)",
         ).bind(json!(ids).to_string()).execute(&mut *conn).await?;
     }
-    tokio::try_join!(
-        qdrant_index::publish(&search.qdrant, collection, points, removed),
-        search.redis.publish(definition.suggestions, &suggestions),
-    )?;
+    qdrant_index::publish(&search.qdrant, collection, points, removed).await?;
+    if !product {
+        search
+            .meili
+            .publish(&search.shop_suggestions, shop_documents, removed_shops)
+            .await?;
+    }
 
     let mut delete = QueryBuilder::<MySql>::new("DELETE FROM search_sync_jobs WHERE entity_type=");
     delete
@@ -556,14 +584,15 @@ async fn ready(search: &Search, conn: &mut MySqlConnection) -> anyhow::Result<bo
     if pending(conn).await? {
         return Ok(false);
     }
-    for (collection, definition) in search.indexes() {
-        if !search.qdrant.collection_exists(collection).await?
-            || !search.redis.ready(definition.suggestions).await?
-        {
+    for (collection, _) in search.indexes() {
+        if !search.qdrant.collection_exists(collection).await? {
             return Ok(false);
         }
     }
-    Ok(true)
+    Ok(!search
+        .meili
+        .needs_settings(&search.shop_suggestions, &shop_suggestion_settings())
+        .await?)
 }
 
 async fn wait_for_access(search: &Search, conn: &mut MySqlConnection) -> anyhow::Result<bool> {
@@ -579,11 +608,12 @@ async fn wait_for_access(search: &Search, conn: &mut MySqlConnection) -> anyhow:
 }
 
 pub async fn prepare(app: &App) -> anyhow::Result<()> {
-    sync_bulk(&app.db, &app.search)
-        .await
-        .context("Preparing Qdrant and Redis search projections")?;
-    canonical::prepare(&app.db, &app.search).await?;
-    tracing::info!("Qdrant and Redis search projections ready");
+    tokio::try_join!(canonical::prepare(&app.db, &app.search), async {
+        sync_bulk(&app.db, &app.search)
+            .await
+            .context("Preparing Qdrant listing and shop projections")
+    })?;
+    tracing::info!("Meilisearch suggestions and Qdrant projections ready");
     Ok(())
 }
 

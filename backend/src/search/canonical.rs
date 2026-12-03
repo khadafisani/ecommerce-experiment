@@ -38,13 +38,7 @@ async fn ensure(conn: &mut MySqlConnection, search: &Search) -> anyhow::Result<(
         &[],
     )
     .await?;
-    if !search.redis.ready("keywords").await? {
-        sqlx::query("UPDATE search_keyword_terms SET dirty=TRUE")
-            .execute(&mut *conn)
-            .await?;
-        search.redis.publish("keywords", &[]).await?;
-    }
-    Ok(())
+    keywords::ensure_index(conn, search).await
 }
 
 pub(super) async fn prepare(db: &MySqlPool, search: &Search) -> anyhow::Result<()> {
@@ -92,7 +86,10 @@ async fn session(db: &MySqlPool, search: &Search, extractor: &mut Extractor) -> 
         let now = tokio::time::Instant::now();
         if last_check.is_none_or(|last| now - last >= Duration::from_secs(30)) {
             ensure(&mut conn, search).await?;
-            last_check = Some(now);
+            if search.hybrid {
+                keywords::ensure_embedder(search).await?;
+            }
+            last_check = Some(tokio::time::Instant::now());
         }
         if last_cleanup.is_none_or(|last| now - last >= Duration::from_secs(30)) {
             if let Err(error) = keywords::clean_queries(&mut conn, extractor, search).await {
@@ -114,9 +111,15 @@ async fn session(db: &MySqlPool, search: &Search, extractor: &mut Extractor) -> 
             false
         };
         let embedded = search.hybrid && embed_pending(&mut conn, search).await?;
+        let keywords_embedded = search.hybrid && keywords::embed_pending(&mut conn, search).await?;
         let keywords_changed = keywords::publish(&mut conn, search).await?;
         let products_changed = publish(&mut conn, search).await?;
-        if !(catalog_changed || embedded || keywords_changed || products_changed) {
+        if !(catalog_changed
+            || embedded
+            || keywords_embedded
+            || keywords_changed
+            || products_changed)
+        {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }
@@ -160,18 +163,26 @@ async fn queue_backfill(conn: &mut MySqlConnection) -> anyhow::Result<bool> {
     Ok(next.is_some())
 }
 
-#[derive(sqlx::FromRow)]
 struct Listing {
     name: String,
     brand: String,
     category: String,
 }
 
-#[derive(sqlx::FromRow)]
 struct Variant {
     id: i64,
     name: String,
     subvariant: String,
+}
+
+#[derive(sqlx::FromRow)]
+struct QueuedListing {
+    product_id: i64,
+    revision: u64,
+    name: Option<String>,
+    brand: String,
+    category: String,
+    catalog_fingerprint: Option<String>,
 }
 
 struct CatalogJob {
@@ -193,8 +204,17 @@ async fn process_catalog(
     extractor: &mut Extractor,
     cache: &mut HashMap<String, CatalogText>,
 ) -> anyhow::Result<bool> {
-    let queued: Vec<(i64, u64)> = sqlx::query_as(
-        "SELECT product_id,revision FROM search_catalog_jobs ORDER BY updated_at,product_id LIMIT ?",
+    let queued: Vec<QueuedListing> = sqlx::query_as(
+        "SELECT j.product_id,j.revision,p.name,COALESCE(b.name,'') brand,
+                COALESCE(c.name,'') category,src.catalog_fingerprint
+         FROM (SELECT product_id,revision,updated_at FROM search_catalog_jobs
+               ORDER BY updated_at,product_id LIMIT ?) j
+         LEFT JOIN (products p JOIN shops s ON s.id=p.shop_id AND NOT s.suspended)
+             ON p.id=j.product_id AND p.status='active'
+         LEFT JOIN taxonomy b ON b.id=p.brand_id
+         LEFT JOIN taxonomy c ON c.id=p.category_id
+         LEFT JOIN search_catalog_sources src ON src.product_id=j.product_id AND src.variant_id=0
+         ORDER BY j.updated_at,j.product_id",
     )
     .bind(BATCH_SIZE as u32)
     .fetch_all(&mut *conn)
@@ -202,29 +222,46 @@ async fn process_catalog(
     if queued.is_empty() {
         return queue_backfill(conn).await;
     }
+    let active_ids: Vec<_> = queued
+        .iter()
+        .filter(|row| row.name.is_some())
+        .map(|row| row.product_id)
+        .collect();
+    let mut variants_by_listing: HashMap<i64, Vec<Variant>> = HashMap::new();
+    if !active_ids.is_empty() {
+        let rows: Vec<(i64, i64, String, String)> = sqlx::query_as(
+            "SELECT v.product_id,v.id,v.name,v.subvariant
+             FROM JSON_TABLE(?, '$[*]' COLUMNS(id BIGINT PATH '$')) wanted
+             STRAIGHT_JOIN variants v FORCE INDEX (product_id)
+                 ON v.product_id=wanted.id AND v.enabled=TRUE
+             ORDER BY v.product_id,v.id",
+        )
+        .bind(json!(active_ids).to_string())
+        .fetch_all(&mut *conn)
+        .await?;
+        for (product_id, id, name, subvariant) in rows {
+            variants_by_listing
+                .entry(product_id)
+                .or_default()
+                .push(Variant {
+                    id,
+                    name,
+                    subvariant,
+                });
+        }
+    }
     let mut jobs = Vec::new();
     let mut titles = Vec::new();
     let mut options = Vec::new();
-    for (id, revision) in queued {
-        let listing: Option<Listing> = sqlx::query_as(
-            "SELECT p.name,COALESCE(b.name,'') brand,COALESCE(c.name,'') category FROM products p
-             JOIN shops s ON s.id=p.shop_id
-             LEFT JOIN taxonomy b ON b.id=p.brand_id LEFT JOIN taxonomy c ON c.id=p.category_id
-             WHERE p.id=? AND p.status='active' AND NOT s.suspended",
-        )
-        .bind(id)
-        .fetch_optional(&mut *conn)
-        .await?;
-        let variants: Vec<Variant> = if listing.is_some() {
-            sqlx::query_as(
-                "SELECT id,name,subvariant FROM variants WHERE product_id=? AND enabled ORDER BY id",
-            )
-            .bind(id)
-            .fetch_all(&mut *conn)
-            .await?
-        } else {
-            Vec::new()
-        };
+    for row in queued {
+        let id = row.product_id;
+        let revision = row.revision;
+        let listing = row.name.map(|name| Listing {
+            name,
+            brand: row.brand,
+            category: row.category,
+        });
+        let variants = variants_by_listing.remove(&id).unwrap_or_default();
         let fingerprint = listing.as_ref().map_or_else(String::new, |listing| {
             let variants: Vec<_> = variants
                 .iter()
@@ -241,13 +278,7 @@ async fn process_catalog(
                 .to_string(),
             )
         });
-        let existing: Option<String> = sqlx::query_scalar(
-            "SELECT catalog_fingerprint FROM search_catalog_sources WHERE product_id=? AND variant_id=0",
-        )
-        .bind(id)
-        .fetch_optional(&mut *conn)
-        .await?;
-        if existing.as_deref().unwrap_or("") == fingerprint {
+        if row.catalog_fingerprint.as_deref().unwrap_or("") == fingerprint {
             acknowledge(conn, id, revision).await?;
             continue;
         }
@@ -789,8 +820,7 @@ pub(super) async fn hits(
     search: &Search,
     db: &MySqlPool,
     query: &str,
-    allow_hint: bool,
-) -> anyhow::Result<(Vec<CanonicalHit>, Option<String>)> {
+) -> anyhow::Result<Vec<CanonicalHit>> {
     let normalized = keywords::normalize(&offer_filters(query).terms);
     let original = query;
     let query = &normalized;
@@ -807,36 +837,17 @@ pub(super) async fn hits(
         .await;
         match matches {
             Ok(groups) if !groups.is_empty() => {
-                return Ok((
-                    groups
-                        .into_iter()
-                        .map(|id| CanonicalHit {
-                            id,
-                            options: Some(vec![option.clone()]),
-                        })
-                        .collect(),
-                    None,
-                ));
+                return Ok(groups
+                    .into_iter()
+                    .map(|id| CanonicalHit {
+                        id,
+                        options: Some(vec![option.clone()]),
+                    })
+                    .collect());
             }
             Err(error) => tracing::debug!(%error, "could not check exact variant keyword"),
             _ => {}
         }
-    }
-    let hint = if !strong && allow_hint {
-        keywords::spelling_hint(search, original, query).await
-    } else {
-        None
-    };
-    if let Some(hint) = hint
-        && let Ok(corrected) = lexical_search(
-            search,
-            &keywords::normalize(&offer_filters(&hint).terms),
-            true,
-        )
-        .await
-        && !corrected.is_empty()
-    {
-        return Ok((corrected, Some(hint)));
     }
     if search.hybrid
         && !strong
@@ -849,15 +860,15 @@ pub(super) async fn hits(
         )
         .await
         {
-            Ok(Ok(points)) if !points.is_empty() => return Ok((canonical_hits(points), None)),
+            Ok(Ok(points)) if !points.is_empty() => return Ok(canonical_hits(points)),
             Ok(Err(error)) => tracing::debug!(%error, "canonical hybrid fell back to keyword"),
             _ => {}
         }
     }
     if strong {
-        Ok((lexical, None))
+        Ok(lexical)
     } else {
-        Ok((lexical_search(search, query, false).await?, None))
+        lexical_search(search, query, false).await
     }
 }
 
