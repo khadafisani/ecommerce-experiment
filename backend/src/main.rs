@@ -11,6 +11,7 @@ mod recommendations;
 mod search;
 #[cfg(test)]
 mod security_tests;
+mod swagger;
 mod test_seed;
 mod uploads;
 
@@ -328,6 +329,9 @@ async fn main() -> anyhow::Result<()> {
             "Usage: tosca-market [--seed-test | --prepare-search | --compress-product-embeddings | --compress-canonical-embeddings | --import-amazon [--limit TOTAL]]"
         ),
     };
+    let swagger_enabled = setting("SWAGGER_ENABLED", "false")
+        .parse::<bool>()
+        .map_err(|_| anyhow::anyhow!("SWAGGER_ENABLED must be true or false"))?;
     let url = env::var("DATABASE_URL")
         .map_err(|_| anyhow::anyhow!("Set DATABASE_URL in the backend environment"))?;
     let max_connections = setting("DATABASE_POOL_MAX_CONNECTIONS", "100")
@@ -446,6 +450,7 @@ async fn main() -> anyhow::Result<()> {
                 .layer(middleware::from_fn(prevent_api_caching)),
         )
         .nest_service("/uploads", uploads::public_files(uploads::PUBLIC_DIR))
+        .merge(swagger::routes(swagger_enabled)?)
         .fallback_service(
             ServeDir::new("../frontend/dist")
                 .fallback(ServeFile::new("../frontend/dist/index.html")),

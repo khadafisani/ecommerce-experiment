@@ -20,3 +20,4 @@ amazon_products.csv
 /backend/import-food.py
 *.parquet
 command.txt
+kernel.errors.txt
