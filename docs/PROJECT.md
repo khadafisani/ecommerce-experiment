@@ -29,7 +29,7 @@ Manual checkout reserves stock for 24 hours by default. The backend cancels expi
 ## How the system fits together
 
 ```mermaid
-flowchart LR
+flowchart TB
     Browser["Svelte storefront and workspaces"] --> API["Rust and Axum API"]
     API -->|Orders, catalog, and live availability| DB[("MariaDB")]
     API -->|Autocomplete while typing| Meili[("Meilisearch")]
