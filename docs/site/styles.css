@@ -1,0 +1,87 @@
+@import "tailwindcss" source(none);
+@source inline("sr-only");
+
+:root {
+  --paper: #faf9f5;
+  --white: #fff;
+  --ink: #202d2c;
+  --muted: #4c605c;
+  --teal: #12685f;
+  --wash: #e8f1ed;
+  --line: #d9e1dc;
+  --code: #202d2c;
+  --header-height: 4.5rem;
+}
+
+@layer base {
+  body { @apply min-h-screen bg-(--paper) text-(--ink) antialiased; font-family: Inter, system-ui, sans-serif; }
+  a { @apply text-(--teal); }
+  :focus-visible { @apply outline-2 outline-offset-4 outline-(--teal); }
+  [id] { scroll-margin-top: calc(var(--header-height) + 1rem); }
+  :where(code) { overflow-wrap: anywhere; }
+}
+
+@layer components {
+  .skip-link { @apply fixed top-3 left-3 z-50 -translate-y-24 rounded bg-(--white) p-3 focus:translate-y-0; }
+  .site-header { @apply sticky top-0 z-20 flex min-h-17 items-center justify-between border-b border-(--line) bg-(--white) px-5 lg:min-h-18 lg:px-12; }
+  .brand { @apply flex items-center gap-2.25 font-bold text-(--ink) no-underline; }
+  .brand span { @apply text-xl text-(--teal); }
+  .primary-nav { @apply hidden items-center gap-8 text-sm font-semibold lg:flex; }
+  .primary-nav a, .mobile-menu a { @apply text-(--muted) hover:text-(--teal); }
+  .primary-nav a[aria-current], .mobile-menu a[aria-current] { @apply text-(--teal) underline decoration-2 underline-offset-5; }
+  .mobile-menu { @apply lg:hidden; }
+  .mobile-menu summary { @apply cursor-pointer list-none rounded border border-(--line) px-3 py-2 text-sm font-semibold; }
+  .mobile-menu summary::-webkit-details-marker { display: none; }
+  .mobile-menu nav { @apply absolute inset-x-0 top-full grid max-h-[80dvh] gap-3 overflow-auto border-b border-(--line) bg-(--white) px-5 py-5 shadow-sm; }
+  .mobile-sections { @apply grid gap-3 border-t border-(--line) pt-4 pl-3; }
+  .docs-layout { @apply mx-auto grid max-w-[90rem] lg:grid-cols-[15.75rem_minmax(0,1fr)]; }
+  .docs-sidebar { @apply hidden border-r border-(--line) lg:block; }
+  .docs-sidebar nav { @apply sticky top-18 grid max-h-[calc(100dvh-4.5rem)] content-start gap-2 overflow-y-auto px-6 pt-11 pb-10 pl-12; }
+  .docs-sidebar a { @apply border-l-2 border-transparent py-1 pl-2.5 text-sm leading-snug text-(--muted) hover:text-(--teal); }
+  .docs-sidebar a[aria-current] { @apply border-(--teal) font-semibold text-(--teal); }
+  .docs-sidebar .eyebrow { @apply mb-2; }
+  .docs-main { @apply min-w-0 px-5 pt-8 pb-15 lg:pr-20 lg:pl-11 lg:pt-13 lg:pb-20; }
+  .docs-main > * { @apply max-w-[53.125rem]; }
+  .changelog-main { @apply mx-auto max-w-[55rem] px-5 pt-8 pb-15 lg:pt-13 lg:pb-20; }
+  .page-lead { @apply grid justify-items-start gap-3.75 border-b border-(--line) pb-8; }
+  .eyebrow { @apply font-mono text-xs font-semibold tracking-wider text-(--teal) uppercase; }
+  .page-lead h1 { @apply text-4xl leading-tight font-bold tracking-tight md:text-5xl; }
+  .lead { @apply max-w-[46rem] text-base leading-relaxed text-(--muted) md:text-lg; }
+  .primary-action { @apply mt-1 rounded-md bg-(--teal) px-4 py-2.5 font-semibold text-(--white) hover:brightness-90; }
+  .prose { @apply text-base leading-relaxed text-(--muted); }
+  .docs-section, .release-note { @apply border-b border-(--line) py-8 last:border-b-0 lg:py-9; }
+  .prose :where(h2, h3) { @apply leading-snug font-bold tracking-tight text-(--ink); }
+  .prose h2 { @apply mb-5 text-2xl lg:text-3xl; }
+  .prose h3 { @apply mt-6 mb-3 text-xl; }
+  .prose :where(p, ul, ol, blockquote, figure, .table-scroll, .code-block) { @apply mb-4; }
+  .prose ul { @apply list-disc space-y-2 pl-5; }
+  .prose ol { @apply list-decimal space-y-2 pl-5; }
+  .prose a { @apply underline decoration-1 underline-offset-3; }
+  .prose strong { @apply font-semibold text-(--ink); }
+  .prose :not(pre) > code { @apply rounded bg-(--wash) px-1.25 py-0.5 font-mono text-[0.9em] text-(--ink); }
+  .prose blockquote { @apply rounded-md border-l-3 border-(--teal) bg-(--wash) px-4 py-3 text-(--ink); }
+  .prose blockquote p:last-child { @apply mb-0; }
+  .table-scroll { @apply max-w-full overflow-x-auto rounded-md border border-(--line) bg-(--white); }
+  .table-scroll table { @apply min-w-[36rem] w-full border-collapse text-left text-sm; }
+  .table-scroll th { @apply bg-(--wash) px-4 py-3 font-semibold text-(--ink); }
+  .table-scroll td { @apply border-t border-(--line) px-4 py-3 align-top; }
+  .code-block { @apply overflow-hidden rounded-md bg-(--code) text-(--white); }
+  .code-bar { @apply flex min-h-11 items-center justify-between gap-3 border-b border-white/15 px-4 py-2 font-mono text-xs text-(--wash); }
+  .code-bar button { @apply cursor-pointer rounded border border-white/35 px-2 py-1 text-white hover:bg-white/15 focus-visible:outline-white; }
+  .code-block pre { @apply max-w-full overflow-x-auto px-4 py-3 font-mono text-sm; }
+  .code-block pre code { overflow-wrap: normal; }
+  .diagram { @apply grid gap-3 rounded-md border border-(--line) bg-(--white) p-4 sm:p-5.5; }
+  .diagram-services { @apply grid gap-3 sm:grid-cols-2 xl:grid-cols-4; }
+  .diagram-node { @apply grid content-center gap-1 rounded-md border border-(--line) bg-(--wash) px-3 py-3 text-center text-sm; }
+  .diagram-connector { @apply mb-0 text-center text-sm font-semibold text-(--teal); }
+  .diagram-background { @apply border-t border-dashed border-(--teal) pt-2; }
+  .version-row { @apply mt-2 flex flex-wrap items-center gap-3.5; }
+  .version-row strong { @apply font-mono text-3xl; }
+  .status { @apply rounded-full bg-(--wash) px-3 py-1 text-sm font-semibold text-(--teal); }
+  .version-source { @apply text-sm text-(--muted); }
+  .history { @apply pt-8; }
+  .history-entry { @apply grid gap-2 border-b border-(--line) py-6 sm:grid-cols-[8.5rem_minmax(0,1fr)] sm:gap-6; }
+  .history-entry h3 { @apply mt-0; }
+  .history-entry > div > :last-child { @apply mb-0; }
+  .entry-date { @apply mb-0 font-mono text-sm font-semibold text-(--teal) uppercase; }
+}

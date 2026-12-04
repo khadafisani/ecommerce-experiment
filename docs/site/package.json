@@ -1,0 +1,14 @@
+{
+  "name": "tosca-market-docs",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs && tailwindcss -i styles.css -o dist/styles.css --minify",
+    "preview": "node preview.mjs"
+  },
+  "devDependencies": {
+    "@tailwindcss/cli": "4.1.18",
+    "markdown-it": "14.1.1",
+    "tailwindcss": "4.1.18"
+  }
+}

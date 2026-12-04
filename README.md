@@ -4,6 +4,8 @@ Tosca Market is an experimental Indonesian marketplace with a storefront for sho
 
 For the system flow, stack decisions, AI models, configuration reference, and author’s note, see the [project documentation](docs/PROJECT.md).
 
+For recent changes and version history, see the [changelog](docs/CHANGELOG.md).
+
 ## Stack
 
 | Component | Role |
@@ -77,3 +79,16 @@ bun run dev
 Vite proxies API and upload requests to port `8080`. Open the [development storefront](http://localhost:5173).
 
 For sample data, API docs, or serving the built frontend from Axum, see [local development options](docs/PROJECT.md#local-development-options).
+
+## Build the documentation website
+
+From the repository root, build and preview the documentation and changelog.
+
+```powershell
+cd docs/site
+npm ci
+npm run build
+npm run preview
+```
+
+Open [the documentation preview](http://127.0.0.1:4173). The build writes the static site to `docs/site/dist/` and reads the app version from `backend/Cargo.toml`.

@@ -2,6 +2,8 @@
 
 Tosca Market is an Indonesian marketplace experiment. It follows a purchase from discovery and checkout through merchant fulfillment and admin moderation, while exploring how search, recommendations, and request handling affect the shopping experience. For installation, see the [README](../README.md).
 
+For recent changes and version history, see the [changelog](CHANGELOG.md).
+
 ## Why I chose this stack
 
 | Technology | Why I chose it |

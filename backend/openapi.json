@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Tosca Market API",
-    "version": "0.1.0",
+    "version": "0.2.0",
     "description": "Storefront, merchant and admin endpoints. For Try it out, open Swagger UI on APP_URL and sign in using the storefront or POST /auth/login. The browser sends the session cookie automatically. Responses whose shape depends on catalog data or account role are documented as JSON."
   },
   "servers": [
