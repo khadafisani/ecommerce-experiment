@@ -41,7 +41,7 @@ const LISTINGS: IndexDefinition = IndexDefinition {
         LEFT JOIN shops s ON s.id=p.shop_id
         LEFT JOIN taxonomy c ON c.id=p.category_id
         LEFT JOIN taxonomy b ON b.id=p.brand_id
-        LEFT JOIN product_embeddings e ON e.product_id=p.id AND e.model='e5_small_v1'
+        LEFT JOIN product_embeddings e ON e.product_id=p.id AND e.model=?
             AND e.fingerprint=SHA2(CONCAT('passage: ',p.name,' | ',COALESCE(b.name,''),' | ',
                 COALESCE(c.name,''),' | ',p.description),256)
         WHERE j.entity_type='product' ORDER BY j.updated_at,j.entity_id LIMIT ?",
@@ -480,10 +480,14 @@ async fn publish_batch(
     collection: &str,
     definition: &IndexDefinition,
 ) -> anyhow::Result<usize> {
-    let jobs: Vec<Job> = sqlx::query_as(definition.select_jobs)
-        .bind(BATCH_SIZE)
-        .fetch_all(&mut *conn)
-        .await?;
+    let product = definition.kind == "product";
+    let query = sqlx::query_as(definition.select_jobs);
+    let query = if product {
+        query.bind(embeddings::MODEL)
+    } else {
+        query
+    };
+    let jobs: Vec<Job> = query.bind(BATCH_SIZE).fetch_all(&mut *conn).await?;
     if jobs.is_empty() {
         return Ok(0);
     }
@@ -492,7 +496,6 @@ async fn publish_batch(
     let mut active = Vec::new();
     let mut shop_documents = Vec::new();
     let mut removed_shops = Vec::new();
-    let product = definition.kind == "product";
     let mut decoder = zstd::bulk::Decompressor::new()?;
     for job in &jobs {
         let id = u64::try_from(job.entity_id)?;

@@ -120,22 +120,44 @@ fn embedder_settings() -> Value {
     }}})
 }
 
-pub(super) async fn ensure_embedder(search: &Search) -> anyhow::Result<()> {
-    let desired = embedder_settings();
-    if search
+pub(super) async fn has_legacy_embedder(search: &Search) -> anyhow::Result<bool> {
+    Ok(search
         .meili
-        .needs_settings(&search.keywords, &desired)
+        .index_settings(&search.keywords)
+        .await?
+        .is_some_and(|settings| {
+            settings["embedders"]
+                .get(embeddings::LEGACY_MODEL)
+                .is_some()
+        }))
+}
+
+pub(super) async fn prepare_embedder(search: &Search, offset: &mut usize) -> anyhow::Result<bool> {
+    let mut desired = embedder_settings();
+    if *offset == 0 {
+        if !search
+            .meili
+            .needs_settings(&search.keywords, &desired)
+            .await?
+        {
+            return Ok(true);
+        }
+        tracing::info!(index = %search.keywords, "preparing existing keywords for embeddings");
+    }
+    if let Some(next) = search
+        .meili
+        .prepare_user_vectors_page(&search.keywords, embeddings::MODEL, *offset)
         .await?
     {
-        tracing::info!(index = %search.keywords, "preparing existing keywords for embeddings");
-        search
-            .meili
-            .prepare_user_vectors(&search.keywords, embeddings::MODEL)
-            .await?;
-        search.meili.configure(&search.keywords, &desired).await?;
-        tracing::info!(index = %search.keywords, "keyword embedder ready");
+        *offset = next;
+        return Ok(false);
     }
-    Ok(())
+    // Start a fresh pass if writes during pagination left a document unprepared.
+    *offset = 0;
+    desired["embedders"][embeddings::LEGACY_MODEL] = Value::Null;
+    search.meili.configure(&search.keywords, &desired).await?;
+    tracing::info!(index = %search.keywords, "keyword embedder ready");
+    Ok(true)
 }
 
 #[derive(Deserialize)]
@@ -553,10 +575,12 @@ pub(super) async fn embed_pending(
     };
     let mut compressor = embeddings::storage::compressor()?;
     let mut tx = sqlx::Connection::begin(conn).await?;
-    for ((id, _), vector) in rows.into_iter().zip(vectors) {
-        sqlx::query("UPDATE search_keyword_terms SET embedding_zstd=?,dirty=TRUE WHERE id=?")
+    for ((id, phrase), vector) in rows.into_iter().zip(vectors) {
+        sqlx::query("UPDATE search_keyword_terms SET embedding_zstd=?,embedding_model=?,dirty=TRUE WHERE id=? AND phrase=?")
             .bind(embeddings::storage::encode(&mut compressor, &vector)?)
+            .bind(embeddings::MODEL)
             .bind(id)
+            .bind(phrase)
             .execute(&mut *tx)
             .await?;
     }
@@ -564,12 +588,18 @@ pub(super) async fn embed_pending(
     Ok(true)
 }
 
-pub(super) async fn publish(conn: &mut MySqlConnection, search: &Search) -> anyhow::Result<bool> {
+pub(super) async fn publish(
+    conn: &mut MySqlConnection,
+    search: &Search,
+    legacy_embedder: bool,
+) -> anyhow::Result<bool> {
     let rows: Vec<KeywordDocument> = sqlx::query_as(
-        "SELECT k.id,k.phrase,k.demand,k.aliases,k.embedding_zstd,
+        "SELECT k.id,k.phrase,k.demand,k.aliases,
+         CASE WHEN k.embedding_model=? THEN k.embedding_zstd END AS embedding_zstd,
          EXISTS(SELECT 1 FROM search_catalog_sources s WHERE s.keyword_id=k.id) active
          FROM search_keyword_terms k WHERE k.dirty=TRUE ORDER BY k.id LIMIT 256",
     )
+    .bind(embeddings::MODEL)
     .fetch_all(&mut *conn)
     .await?;
     if rows.is_empty() {
@@ -596,6 +626,9 @@ pub(super) async fn publish(conn: &mut MySqlConnection, search: &Search) -> anyh
                 "embeddings":embedding.map(|vector| vec![vector]).unwrap_or_default(),
                 "regenerate":false,
             }});
+            if legacy_embedder {
+                document["_vectors"][embeddings::LEGACY_MODEL] = Value::Null;
+            }
             documents.push(document);
         } else {
             removed.push(json!(row.id));

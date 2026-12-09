@@ -377,7 +377,7 @@ async fn main() -> anyhow::Result<()> {
     }
     let recommendations = recommendations::Recommendations::new();
     let hybrid_search = setting("SEMANTIC_SEARCH_ENABLED", "false") == "true";
-    let embedding_device = setting("EMBEDDINGS_DEVICE", "cpu").parse()?;
+    let embedding_device = setting("EMBEDDINGS_DEVICE", "vulkan").parse()?;
     let embedder =
         embeddings::Embedder::new(!seed_test && (hybrid_search || recommendations.enabled()));
     let app = App {

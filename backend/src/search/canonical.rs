@@ -45,8 +45,9 @@ pub(super) async fn prepare(db: &MySqlPool, search: &Search) -> anyhow::Result<(
     let mut conn = MySqlConnection::connect_with(&db.connect_options()).await?;
     if try_lock(&mut conn).await? {
         ensure(&mut conn, search).await?;
+        let legacy_embedder = keywords::has_legacy_embedder(search).await?;
         loop {
-            let keywords = keywords::publish(&mut conn, search).await?;
+            let keywords = keywords::publish(&mut conn, search, legacy_embedder).await?;
             let products = publish(&mut conn, search).await?;
             if !keywords && !products {
                 break;
@@ -82,13 +83,14 @@ async fn session(db: &MySqlPool, search: &Search, extractor: &mut Extractor) -> 
     let mut last_check = None;
     let mut last_cleanup = None;
     let mut catalog_retry_at = tokio::time::Instant::now();
+    let mut keyword_embedder_ready = false;
+    let mut legacy_embedder = keywords::has_legacy_embedder(search).await?;
+    let mut keyword_offset = 0;
+    let mut keyword_retry_at = catalog_retry_at;
     loop {
         let now = tokio::time::Instant::now();
         if last_check.is_none_or(|last| now - last >= Duration::from_secs(30)) {
             ensure(&mut conn, search).await?;
-            if search.hybrid {
-                keywords::ensure_embedder(search).await?;
-            }
             last_check = Some(tokio::time::Instant::now());
         }
         if last_cleanup.is_none_or(|last| now - last >= Duration::from_secs(30)) {
@@ -111,10 +113,30 @@ async fn session(db: &MySqlPool, search: &Search, extractor: &mut Extractor) -> 
             false
         };
         let embedded = search.hybrid && embed_pending(&mut conn, search).await?;
-        let keywords_embedded = search.hybrid && keywords::embed_pending(&mut conn, search).await?;
-        let keywords_changed = keywords::publish(&mut conn, search).await?;
+        let keywords_embedded =
+            keyword_embedder_ready && keywords::embed_pending(&mut conn, search).await?;
+        let keywords_changed = keywords::publish(&mut conn, search, legacy_embedder).await?;
         let products_changed = publish(&mut conn, search).await?;
+        // Limit Meilisearch preparation to one page per worker pass, so catalog
+        // extraction and canonical inference continue while it scans the index.
+        let preparing_keywords =
+            search.hybrid && !keyword_embedder_ready && now >= keyword_retry_at;
+        if preparing_keywords {
+            match keywords::prepare_embedder(search, &mut keyword_offset).await {
+                Ok(ready) => {
+                    keyword_embedder_ready = ready;
+                    if ready {
+                        legacy_embedder = false;
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, keyword_offset, "keyword embedder preparation will retry");
+                    keyword_retry_at = tokio::time::Instant::now() + Duration::from_secs(5);
+                }
+            }
+        }
         if !(catalog_changed
+            || preparing_keywords
             || embedded
             || keywords_embedded
             || keywords_changed
@@ -655,7 +677,7 @@ async fn embed_pending(conn: &mut MySqlConnection, search: &Search) -> anyhow::R
     let records: Vec<(String, String)> = sqlx::query_as(
         "SELECT c.id,t.passage
          FROM search_canonical_products c JOIN search_canonical_embedding_text t ON t.id=c.id
-         WHERE NOT c.embedded ORDER BY c.id LIMIT 8",
+         WHERE c.needs_embedding=TRUE ORDER BY c.id LIMIT 16",
     )
     .fetch_all(&mut *conn)
     .await?;
@@ -672,10 +694,11 @@ async fn embed_pending(conn: &mut MySqlConnection, search: &Search) -> anyhow::R
             .with_context(|| format!("encoding the embedding for canonical product {key}"))?;
         sqlx::query(
             "UPDATE search_canonical_products c JOIN search_canonical_embedding_text t ON t.id=c.id
-             SET c.embedding_zstd=?,c.embedding=NULL,c.embedded=TRUE,c.embedding_fingerprint=SHA2(?,256),c.dirty=TRUE
+             SET c.embedding_zstd=?,c.embedding=NULL,c.embedded=TRUE,c.embedding_model=?,c.embedding_fingerprint=SHA2(?,256),c.dirty=TRUE
              WHERE c.id=? AND SHA2(t.passage,256)=SHA2(?,256)",
         )
         .bind(compressed)
+        .bind(embeddings::MODEL)
         .bind(&text)
         .bind(key)
         .bind(&text)
@@ -708,8 +731,9 @@ async fn publish(conn: &mut MySqlConnection, search: &Search) -> anyhow::Result<
             WHERE s.canonical_id=c.id AND s.variant_id>0) options
          FROM search_canonical_products c JOIN search_keyword_terms k ON k.id=c.keyword_id
          LEFT JOIN search_canonical_embedding_text t ON t.id=c.id AND c.embedding_fingerprint=SHA2(t.passage,256)
+           AND c.embedding_model=?
          WHERE c.dirty=TRUE ORDER BY c.id LIMIT 128",
-    ).fetch_all(&mut *conn).await?;
+    ).bind(embeddings::MODEL).fetch_all(&mut *conn).await?;
     if rows.is_empty() {
         return Ok(false);
     }

@@ -2,7 +2,16 @@
 
 A record of the marketplace’s search, model, API, and product changes. Entries use Git commit dates.
 
-## 0.2.0 (in development)
+## 0.3.0 (in development)
+
+- Replaced E5 with text-only EmbeddingGemma 2 Q4_K_M. The Rust backend runs inference through llama.cpp and Vulkan and uses 512-dimensional MRL vectors for search and recommendations.
+- Added a background migration for listing, canonical product, and keyword vectors, with a separate Gemma vector field in Qdrant.
+- Switched the local Rust extractor to the GLiNER 2.5 INT8 OpenVINO encoder and kept the existing DanKau boundary head on CPU. Existing keyword extraction results are reused.
+- Updated the API and bundled OpenAPI specification to `0.3.0`.
+
+For local setup and upgrade steps, see [Models and GPU setup](PROJECT.md#models-and-gpu-setup).
+
+## 0.2.0
 
 - Added a project changelog.
 - Bumped the app version from `0.1.0` to `0.2.0`.

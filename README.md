@@ -58,7 +58,7 @@ Copy-Item .env.example .env
 - Match `APP_URL` to the storefront origin you open in the browser. The Vite default is `http://localhost:5173`.
 - Set `QDRANT_GRPC_URL` and `MEILI_URL` if the service addresses differ from the example. Set their API keys if enabled and use a distinct `SEARCH_NAMESPACE` for each catalog sharing these services.
 
-For local named-entity recognition on Windows x64 with Intel Arc, run `.\setup-gliner.ps1` from `backend/` before starting the API. For HTTP extraction or other platforms, see the [model setup](docs/PROJECT.md#models-and-gpu-setup).
+For local named-entity recognition on Windows x64 with Intel Arc, run `.\setup-gliner.ps1` from `backend/` before starting the API. Semantic search and recommendations also need the EmbeddingGemma assets and the pinned llama.cpp runtime. The local models load inside the backend process. [Model setup and upgrade steps](docs/PROJECT.md#models-and-gpu-setup)
 
 ```powershell
 cargo run --release --locked

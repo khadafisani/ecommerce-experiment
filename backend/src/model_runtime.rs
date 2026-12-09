@@ -3,7 +3,7 @@ use std::sync::Mutex;
 use anyhow::{Context, Result};
 use ort::environment::Environment;
 
-// The OpenVINO plugin needs the environment to outlive all model sessions.
+// Share one ONNX Runtime environment across boundary-head sessions.
 static ENVIRONMENT: Mutex<Option<Environment>> = Mutex::new(None);
 
 pub(crate) fn environment() -> Result<Environment> {

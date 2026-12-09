@@ -1,5 +1,6 @@
 /backend/target/
 /backend/gliner-assets/
+/backend/embedding-assets/
 /frontend/node_modules/
 /frontend/dist/
 /backend/uploads/

@@ -7,9 +7,13 @@ use std::{
 
 use super::extractor::{Entities, Task};
 use anyhow::{Context, Result, ensure};
+use libloading::os::windows::{
+    LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, Library,
+};
+use openvino::{
+    Core, DeviceType, ElementType, InferRequest, PartialShape, PropertyKey, RwPropertyKey, Shape,
+};
 use ort::{
-    environment::Environment,
-    memory::DeviceType,
     session::Session,
     value::{DynValue, Tensor},
 };
@@ -19,9 +23,6 @@ use tokenizer::SchemaTokenizer;
 
 const ENCODER_TOKENS: usize = 256;
 const HIDDEN_SIZE: usize = 768;
-const OPENVINO: &str = "OpenVINOExecutionProvider";
-
-static PLUGIN_REGISTERED: Mutex<bool> = Mutex::new(false);
 
 pub(super) struct LocalExtractor {
     assets: PathBuf,
@@ -89,45 +90,49 @@ impl Task {
 }
 
 struct Engine {
-    environment: Environment,
+    core: Core,
     tokenizer: SchemaTokenizer,
     encoder_path: PathBuf,
-    encoder: Session,
-    long_encoder: Option<(usize, Session)>,
+    encoder: InferRequest,
+    long_encoder: Option<(usize, InferRequest)>,
     boundary: Session,
 }
 
 impl Engine {
     fn load(assets: &Path) -> Result<Self> {
-        let assets = assets.canonicalize().with_context(|| {
-            format!(
-                "GLiNER assets not found at {}, run setup-gliner.ps1",
-                assets.display()
-            )
-        })?;
+        let assets = std::path::absolute(assets)?;
         let model = assets.join("model");
-        let environment = crate::model_runtime::environment()?;
-        {
-            let mut registered = PLUGIN_REGISTERED
-                .lock()
-                .expect("OpenVINO registration lock");
-            if !*registered {
-                environment
-                    .register_ep_library(
-                        "openvino_ep",
-                        assets.join("runtime/onnxruntime_providers_openvino_plugin.dll"),
-                    )
-                    .context("registering the OpenVINO plugin")?;
-                *registered = true;
-            }
+        let dll = assets.join("openvino").join("openvino_c.dll");
+        // Load the matching OpenVINO DLL set from its own directory before openvino-sys binds to it.
+        let _runtime = unsafe {
+            Library::load_with_flags(
+                &dll,
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+            )
         }
+        .with_context(|| format!("loading {}; run setup-gliner.ps1", dll.display()))?;
+        openvino_sys::library::load_from(&dll).map_err(anyhow::Error::msg)?;
+        let mut core = Core::new()?;
+        let cache = assets.join("cache");
+        std::fs::create_dir_all(&cache)?;
+        core.set_property(
+            &DeviceType::GPU,
+            &RwPropertyKey::CacheDir,
+            &cache.to_string_lossy(),
+        )?;
         let tokenizer = SchemaTokenizer::load(&model.join("tokenizer.json"))?;
-        let encoder_path = model.join("onnx/encoder.onnx");
-        let encoder = open_gpu(&environment, &encoder_path, Some(ENCODER_TOKENS))?;
-        let boundary = open_gpu(&environment, &model.join("onnx/boundary.onnx"), None)?;
-        tracing::info!(device = "openvino:GPU", "local GLiNER extractor ready");
+        let encoder_path = model.join("int8/openvino_model.xml");
+        let encoder = open_encoder(&mut core, &encoder_path, ENCODER_TOKENS)?;
+        let boundary = Session::builder(&crate::model_runtime::environment()?)?
+            .with_intra_threads(4)
+            .map_err(ort::Error::<()>::from)?
+            .commit_from_file(model.join("onnx/boundary.onnx"))?;
+        tracing::info!(
+            device = "openvino:GPU",
+            "INT8 GLiNER encoder and CPU boundary ready"
+        );
         Ok(Self {
-            environment,
+            core,
             tokenizer,
             encoder_path,
             encoder,
@@ -176,7 +181,7 @@ impl Engine {
                 self.long_encoder = None;
                 self.long_encoder = Some((
                     width,
-                    open_gpu(&self.environment, &self.encoder_path, Some(width))?,
+                    open_encoder(&mut self.core, &self.encoder_path, width)?,
                 ));
             }
             let (width, encoder) = self
@@ -188,20 +193,22 @@ impl Engine {
         record.input_ids.resize(width, 0);
         let mut attention_mask = vec![0_i64; width];
         attention_mask[..length].fill(1);
-        let encoded = encoder
-            .run(ort::inputs![
-                "input_ids" => Tensor::from_array(([1, width], record.input_ids))?,
-                "attention_mask" => Tensor::from_array(([1, width], attention_mask))?,
-            ])
-            .context("Fastino encoder inference")?;
-        let (shape, hidden) = encoded
-            .get("hidden_states")
-            .context("missing hidden_states")?
-            .try_extract_tensor::<f32>()?;
+        let shape = Shape::new(&[1, width as i64])?;
+        let mut ids = openvino::Tensor::new(ElementType::I64, &shape)?;
+        ids.get_data_mut::<i64>()?
+            .copy_from_slice(&record.input_ids);
+        let mut mask = openvino::Tensor::new(ElementType::I64, &shape)?;
+        mask.get_data_mut::<i64>()?.copy_from_slice(&attention_mask);
+        encoder.set_tensor("input_ids", &ids)?;
+        encoder.set_tensor("attention_mask", &mask)?;
+        encoder.infer().context("INT8 GLiNER encoder inference")?;
+        let encoded = encoder.get_output_tensor()?;
         ensure!(
-            shape.as_ref() == [1, width as i64, HIDDEN_SIZE as i64],
-            "unexpected Fastino encoder output shape"
+            encoded.get_element_type()? == ElementType::F32
+                && encoded.get_shape()?.get_dimensions() == [1, width as i64, HIDDEN_SIZE as i64],
+            "unexpected INT8 GLiNER encoder output"
         );
+        let hidden = encoded.get_data::<f32>()?;
         let gather = |positions: &[usize]| -> Result<Vec<f32>> {
             let mut output = Vec::with_capacity(positions.len() * HIDDEN_SIZE);
             for &index in positions {
@@ -221,36 +228,25 @@ impl Engine {
     }
 }
 
-fn open_gpu(environment: &Environment, path: &Path, tokens: Option<usize>) -> Result<Session> {
-    let gpu = environment
-        .devices()
-        .find(|device| {
-            matches!(device.ep(), Ok(OPENVINO)) && device.hardware_device().ty() == DeviceType::GPU
-        })
-        .context("no Intel GPU exposed by the OpenVINO plugin")?;
-    let options = [(
-        format!("{OPENVINO}.load_config"),
-        r#"{"GPU":{"INFERENCE_PRECISION_HINT":"f32"}}"#.to_owned(),
-    )];
-    let mut builder = Session::builder(environment)?
-        .with_intra_threads(4)
-        .map_err(ort::Error::<()>::from)?
-        .with_memory_pattern(false)
-        .map_err(ort::Error::<()>::from)?
-        .with_devices([gpu], Some(&options))
-        .map_err(ort::Error::<()>::from)?
-        .with_config_entry("session.disable_cpu_ep_fallback", "1")
-        .map_err(ort::Error::<()>::from)?;
-    if let Some(tokens) = tokens {
-        builder = builder
-            .with_dimension_override("batch", 1)
-            .map_err(ort::Error::<()>::from)?
-            .with_dimension_override("sequence", tokens as i64)
-            .map_err(ort::Error::<()>::from)?;
-    }
-    builder
-        .commit_from_file(path)
-        .with_context(|| format!("compiling {} for OpenVINO GPU", path.display()))
+fn open_encoder(core: &mut Core, path: &Path, tokens: usize) -> Result<InferRequest> {
+    let weights = path.with_extension("bin");
+    let mut model = core
+        .read_model_from_file(
+            path.to_str().context("GLiNER IR path must be UTF-8")?,
+            weights
+                .to_str()
+                .context("GLiNER weights path must be UTF-8")?,
+        )
+        .context("loading the INT8 GLiNER IR; run setup-gliner.ps1")?;
+    let shape = PartialShape::new_static(2, &[1, tokens as i64])?;
+    model.reshape(&[("input_ids", &shape), ("attention_mask", &shape)])?;
+    let compiled = core.compile_model(&model, DeviceType::GPU)?;
+    let device = compiled.get_property(&PropertyKey::Other("EXECUTION_DEVICES".into()))?;
+    ensure!(
+        device.starts_with("GPU") && !device.contains("CPU"),
+        "unexpected GLiNER device {device}"
+    );
+    Ok(compiled.create_infer_request()?)
 }
 
 fn decode(

@@ -10,7 +10,9 @@ use zstd::bulk::{Compressor, Decompressor};
 use super::{DIMENSIONS, valid_vector};
 
 const FLOAT_BYTES: usize = size_of::<f32>();
+#[cfg(test)]
 const VECTOR_BYTES: usize = DIMENSIONS * FLOAT_BYTES;
+const LEGACY_DIMENSIONS: usize = 384;
 const COMPRESSION_LEVEL: i32 = 3;
 const BATCH_SIZE: u32 = 512;
 const PROGRESS_INTERVAL: u64 = 65_536;
@@ -23,7 +25,11 @@ pub(crate) fn compressor() -> anyhow::Result<Compressor<'static>> {
 
 pub(crate) fn encode(compressor: &mut Compressor<'_>, vector: &[f32]) -> anyhow::Result<Vec<u8>> {
     ensure!(valid_vector(vector), "invalid embedding");
-    let mut bytes = [0; VECTOR_BYTES];
+    encode_floats(compressor, vector)
+}
+
+fn encode_floats(compressor: &mut Compressor<'_>, vector: &[f32]) -> anyhow::Result<Vec<u8>> {
+    let mut bytes = vec![0; vector.len() * FLOAT_BYTES];
     for (chunk, value) in bytes
         .as_chunks_mut::<FLOAT_BYTES>()
         .0
@@ -36,11 +42,21 @@ pub(crate) fn encode(compressor: &mut Compressor<'_>, vector: &[f32]) -> anyhow:
 }
 
 fn decode(decoder: &mut Decompressor<'_>, compressed: &[u8]) -> anyhow::Result<Vec<f32>> {
-    let mut bytes = [0; VECTOR_BYTES];
+    let vector = decode_floats(decoder, compressed, DIMENSIONS)?;
+    ensure!(valid_vector(&vector), "invalid embedding values");
+    Ok(vector)
+}
+
+fn decode_floats(
+    decoder: &mut Decompressor<'_>,
+    compressed: &[u8],
+    dimensions: usize,
+) -> anyhow::Result<Vec<f32>> {
+    let mut bytes = vec![0; dimensions * FLOAT_BYTES];
     let size = decoder
         .decompress_to_buffer(compressed, &mut bytes[..])
         .context("decompressing embedding")?;
-    ensure!(size == VECTOR_BYTES, "invalid embedding byte count");
+    ensure!(size == bytes.len(), "invalid embedding byte count");
     let vector: Vec<_> = bytes
         .as_chunks::<FLOAT_BYTES>()
         .0
@@ -48,7 +64,10 @@ fn decode(decoder: &mut Decompressor<'_>, compressed: &[u8]) -> anyhow::Result<V
         .copied()
         .map(f32::from_le_bytes)
         .collect();
-    ensure!(valid_vector(&vector), "invalid embedding values");
+    ensure!(
+        vector.iter().all(|v| v.is_finite()),
+        "invalid embedding values"
+    );
     Ok(vector)
 }
 
@@ -132,9 +151,14 @@ where
         let encoded: Vec<_> = rows
             .into_iter()
             .map(|(id, Json(vector))| {
-                let compressed = encode(&mut compressor, &vector)
+                ensure!(
+                    (vector.len() == LEGACY_DIMENSIONS || vector.len() == DIMENSIONS)
+                        && vector.iter().all(|v| v.is_finite()),
+                    "invalid legacy embedding for {table}/{id}"
+                );
+                let compressed = encode_floats(&mut compressor, &vector)
                     .with_context(|| format!("converting the legacy embedding {table}/{id}"))?;
-                let restored = decode(&mut decoder, &compressed)
+                let restored = decode_floats(&mut decoder, &compressed, vector.len())
                     .with_context(|| format!("verifying the converted embedding {table}/{id}"))?;
                 ensure!(
                     vector

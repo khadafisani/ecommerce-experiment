@@ -38,12 +38,12 @@ flowchart TB
     API -->|Submitted search and recommendations| Qdrant[("Qdrant")]
     API -.->|Query embedding when enabled| Models
     DB -->|Durable outbox| Worker["Background workers"]
-    Models["GLiNER 2.5 and multilingual E5"] -->|Extracted text and embeddings| Worker
+    Models["GLiNER 2.5 INT8 and EmbeddingGemma 2 (in-process)"] -->|Extracted text and embeddings| Worker
     Worker -->|Keyword phrases, aliases, and shop names| Meili
     Worker -->|Listing, shop, and canonical projections| Qdrant
 ```
 
-- **While typing**, Meilisearch suggests short keyword phrases, aliases, and shop names. Prefix and typo-tolerant matches come first. With semantic search enabled, a multiword query can fall back to E5 similarity when lexical keyword matching finds nothing.
+- **While typing**, Meilisearch suggests short keyword phrases, aliases, and shop names. Prefix and typo-tolerant matches come first. With semantic search enabled, a multiword query can fall back to EmbeddingGemma 2 similarity when lexical keyword matching finds nothing.
 - **On Enter**, Qdrant searches shops and tries canonical product groups first for products. A canonical group represents a product that may be sold by several merchants. MariaDB checks which listings in the group are visible and whether their variants match the query. When that path yields no eligible product results, the backend searches the Qdrant listing index directly.
 - **When the catalog changes**, MariaDB queues work in the same transaction as the change. Background workers refresh the secondary indexes and acknowledge outbox work after the destination confirms the write. Indexes can be rebuilt from the catalog and stored embeddings. [Search routing and outbox worker](../backend/src/search.rs)
 
@@ -51,21 +51,35 @@ flowchart TB
 
 | Task | Model | How it is used |
 | --- | --- | --- |
-| Vector embeddings | [Multilingual E5 Small](https://huggingface.co/intfloat/multilingual-e5-small) | Produces 384-dimensional vectors for listing recommendations, canonical search, and the Meilisearch keyword fallback. MariaDB stores new embeddings compressed by default. |
-| Named entity recognition (NER) | [Fastino GLiNER 2.5 multi-v1](https://huggingface.co/fastino/gliner2.5-multi-v1) | Helps extract product names and attributes from catalog text and submitted queries. The backend validates the extracted text and groups listings by the normalized product name, brand, and category. The Windows local path uses a pinned [ONNX export](https://huggingface.co/DanKau/gliner2.5-multi-v1-onnx). |
+| Vector embeddings | [EmbeddingGemma 2](https://huggingface.co/google/embeddinggemma-2) | Uses the text-only Q4_K_M model. Matryoshka Representation Learning (MRL) lets the backend keep the first 512 of 768 dimensions and normalize the result for recommendations, canonical search, and keyword fallback. |
+| Named entity recognition (NER) | [Fastino GLiNER 2.5 multi-v1](https://huggingface.co/fastino/gliner2.5-multi-v1) | Helps extract product names and attributes from catalog text and submitted queries. The backend validates the extracted text and groups listings by the normalized product name, brand, and category. The Windows local path uses a pinned [INT8 OpenVINO encoder](https://huggingface.co/alanfzc/gliner2.5-multi-v1-int8-ov) and the [DanKau ONNX boundary head](https://huggingface.co/DanKau/gliner2.5-multi-v1-onnx). |
 
-The in-process GPU path I’m developing for NER is **Intel Arc with OpenVINO on Windows x64**. GLiNER runs its encoder and boundary graphs through ONNX Runtime with the OpenVINO GPU provider. Support for other GPUs in this local NER path is future work. E5 has its own runtime choice and defaults to CPU. On Windows, `EMBEDDINGS_DEVICE=directml` enables GPU embeddings and falls back to CPU if initialization fails. [GLiNER runtime](../backend/src/search/gliner.rs), [E5 runtime](../backend/src/embeddings.rs)
+In the Windows x64 local setup, one `cargo run --release --locked` starts Axum and its background workers. Both models run inside the Axum process. EmbeddingGemma 2 uses the pinned llama.cpp DLLs and defaults to Vulkan. GLiNER uses OpenVINO on Intel Arc for its INT8 encoder and ONNX Runtime on the CPU for the boundary head. [Embedding runtime](../backend/src/embeddings.rs) · [GLiNER runtime](../backend/src/search/gliner.rs)
 
-### Start GLiNER on Intel Arc
+### Set up both models on Windows
 
-From `backend/` in Windows x64 PowerShell:
+Extract the pinned Prism build `prism-b12232-f702476` for Windows x64 and Vulkan. From `backend/` in PowerShell, pass its directory to the embedding setup script. Both scripts verify the model downloads. [Prism release](https://github.com/PrismML-Eng/llama.cpp/releases/tag/prism-b12232-f702476)
 
 ```powershell
 .\setup-gliner.ps1
+.\setup-embeddings.ps1 -LlamaDir 'C:/llama-prism-b12232-f702476-bin-win-vulkan-x64'
+```
+
+Set `GEMMA_LLAMA_DIR` in `backend/.env` to that same directory. Keep `EMBEDDINGS_DEVICE=vulkan` for GPU inference and set `SEARCH_GLINER_MODE=local` to select the in-process extractor. Enable `SEMANTIC_SEARCH_ENABLED=true` for semantic search and `RECOMMENDATIONS_ENABLED=true` for personalized recommendations. Run the backend from the same directory.
+
+```powershell
 cargo run --release --locked
 ```
 
-The script downloads and verifies the pinned model and OpenVINO binaries. The extractor loads on its first job and logs `local GLiNER extractor ready` with `device="openvino:GPU"`. Use `GLINER_ASSET_DIR` to point to a custom install directory.
+The embedding worker loads Gemma during startup when either feature is enabled and logs `local text embedder ready`. GLiNER loads on its first extraction job and logs `INT8 GLiNER encoder and CPU boundary ready`.
+
+### Upgrade an existing E5 catalog
+
+Change `EMBEDDINGS_DEVICE=directml` to `EMBEDDINGS_DEVICE=vulkan` in an existing Windows configuration and start the backend normally. Startup applies MariaDB migrations `0023` and `0024`. On large catalogs, the new queue index can take time to build before Axum starts listening. [Embedding migration](../backend/migrations/0023_embeddinggemma2.sql) · [Queue index](../backend/migrations/0024_embedding_queue_model_index.sql)
+
+The workers generate Gemma embeddings for new listings and queue active E5 listings in batches after processing the listing jobs that are already due. With semantic search enabled, the workers also migrate canonical product and keyword embeddings. MariaDB stores the new vectors with Zstandard compression.
+
+Qdrant uses the named vector `embeddinggemma2_512_v1` for Gemma queries. Meilisearch continues to serve lexical autocomplete while its Gemma embedder is prepared. GLiNER keeps the existing extraction fingerprints and handles new and pending jobs as they reach the worker.
 
 ### Use a separate extraction worker
 
@@ -92,9 +106,10 @@ Copy the [example environment file](../backend/.env.example) to `backend/.env` f
 | `QDRANT_GRPC_URL`, `QDRANT_API_KEY` | `http://127.0.0.1:6334`, unset | Qdrant endpoint and key when authentication is enabled. |
 | `MEILI_URL`, `MEILI_KEY` | `http://127.0.0.1:7700`, unset | Meilisearch endpoint and key when authentication is enabled. The backend key needs search, index creation, settings, document writes and deletes, and task reads. |
 | `SEARCH_NAMESPACE` | `tosca_market` | Prefix for search indexes and collections. Use a distinct namespace per catalog and the same one for replicas of that catalog. |
-| `RECOMMENDATIONS_ENABLED` | `false` | Enables personalized recommendations and initializes E5 for listing embeddings. |
-| `SEMANTIC_SEARCH_ENABLED` | `false` | Enables semantic fallback and background E5 embedding work for canonical products and autocomplete phrases. |
-| `EMBEDDINGS_DEVICE`, `HF_HOME` | `cpu`, unset | E5 execution device and optional override for the pretrained model cache. |
+| `RECOMMENDATIONS_ENABLED` | `false` | Enables personalized recommendations and initializes EmbeddingGemma 2 for listing embeddings. |
+| `SEMANTIC_SEARCH_ENABLED` | `false` | Enables semantic fallback and background EmbeddingGemma 2 work for canonical products and autocomplete phrases. |
+| `EMBEDDINGS_DEVICE` | `vulkan` | EmbeddingGemma execution device. Also accepts `cpu`. |
+| `GEMMA_LLAMA_DIR`, `GEMMA_MODEL_PATH` | unset, `backend/embedding-assets/gemma-q4.gguf` | Pinned Prism Vulkan DLL directory and optional text-only Q4_K_M model path. |
 | `SEARCH_GLINER_MODE` | `local` on Windows x64, `http` elsewhere | Selects the in-process OpenVINO extractor or the separate HTTP worker. |
 | `GLINER_ASSET_DIR` | `backend/gliner-assets` | Optional asset directory for the local GLiNER model and runtime. |
 | `SEARCH_GLINER_URL`, `SEARCH_GLINER_FALLBACK_URL` | `http://127.0.0.1:11439`, unset | Primary and optional fallback endpoints for HTTP extraction. |
@@ -126,11 +141,11 @@ storage:
 
 Run this from a directory where Qdrant can persist its data. [Qdrant dashboard](http://127.0.0.1:6333/dashboard), [Qdrant configuration reference](https://qdrant.tech/documentation/ops-configuration/configuration/)
 
-The backend creates the listing and canonical collections and configures their named vector `e5_small_v1`:
+The backend creates the listing and canonical collections or adds the named vector `embeddinggemma2_512_v1` to the existing collections.
 
 | Setting | Value | Why it matters |
 | --- | --- | --- |
-| Vector size and distance | 384 dimensions, cosine | Matches the E5 model and its similarity metric. |
+| Vector size and distance | 512 dimensions, cosine | Matches the EmbeddingGemma MRL output and its similarity metric. |
 | Datatype | `turbo8` | Stores vectors in an 8-bit representation, about one-quarter of float32 vector storage. |
 | Vector and HNSW memory tiers | `cold` | Disk-backed storage allows the working set to warm as queries read it. |
 | HNSW inline storage | `false` | Keeps vectors in their separate vector storage. |

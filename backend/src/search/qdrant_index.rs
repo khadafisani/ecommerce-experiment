@@ -5,12 +5,13 @@ use qdrant_client::{
     Payload, Qdrant,
     qdrant::{
         CollectionInfo, Condition, CreateCollectionBuilder, CreateFieldIndexCollectionBuilder,
-        Datatype, DeletePointsBuilder, Distance, FieldType, Filter, Fusion, HnswConfigDiffBuilder,
-        Memory, PointId, PointStruct, PrefetchQueryBuilder, Query, QueryPointsBuilder, ScoredPoint,
-        TextIndexParams, TextQuery, TextScoringParams, TextScoringType, TokenizerType,
-        UpdateCollectionBuilder, UpsertPointsBuilder, VectorParamsBuilder, VectorParamsDiffBuilder,
-        VectorParamsDiffMap, VectorsConfigBuilder, point_id::PointIdOptions, vectors_config,
-        vectors_config_diff,
+        CreateVectorNameRequestBuilder, Datatype, DeletePointsBuilder,
+        DenseVectorCreationConfigBuilder, Distance, FieldType, Filter, Fusion,
+        HnswConfigDiffBuilder, Memory, PointId, PointStruct, PrefetchQueryBuilder, Query,
+        QueryPointsBuilder, ScoredPoint, TextIndexParams, TextQuery, TextScoringParams,
+        TextScoringType, TokenizerType, UpdateCollectionBuilder, UpsertPointsBuilder,
+        VectorParamsBuilder, VectorParamsDiffBuilder, VectorParamsDiffMap, VectorsConfigBuilder,
+        point_id::PointIdOptions, vectors_config, vectors_config_diff,
     },
 };
 
@@ -76,7 +77,27 @@ pub(super) async fn ensure(
         .result
         .ok_or_else(|| anyhow::anyhow!("Qdrant collection information missing for {collection}"))?;
     if vectors {
-        ensure_embedding_storage(client, collection, &info).await?;
+        if !has_current_vector(&info) {
+            let request = CreateVectorNameRequestBuilder::new(
+                collection,
+                embeddings::MODEL,
+                DenseVectorCreationConfigBuilder::new(
+                    embeddings::DIMENSIONS as u64,
+                    Distance::Cosine,
+                )
+                .datatype(Datatype::Turbo8),
+            )
+            .wait(true);
+            client.create_vector_name(request).await?;
+            let updated = client
+                .collection_info(collection)
+                .await?
+                .result
+                .context("Qdrant collection disappeared during embedding setup")?;
+            ensure_embedding_storage(client, collection, &updated).await?;
+        } else {
+            ensure_embedding_storage(client, collection, &info).await?;
+        }
     }
     for &field in text_fields {
         if info.payload_schema.get(field).is_some_and(|field| field.params.as_ref()
@@ -121,6 +142,26 @@ async fn create_field_index(
     Ok(())
 }
 
+fn embedding_vector(info: &CollectionInfo) -> Option<&qdrant_client::qdrant::VectorParams> {
+    match info
+        .config
+        .as_ref()?
+        .params
+        .as_ref()?
+        .vectors_config
+        .as_ref()?
+        .config
+        .as_ref()?
+    {
+        vectors_config::Config::ParamsMap(vectors) => vectors.map.get(embeddings::MODEL),
+        vectors_config::Config::Params(_) => None,
+    }
+}
+
+fn has_current_vector(info: &CollectionInfo) -> bool {
+    embedding_vector(info).is_some()
+}
+
 async fn ensure_embedding_storage(
     client: &Qdrant,
     collection: &str,
@@ -130,23 +171,18 @@ async fn ensure_embedding_storage(
         .config
         .as_ref()
         .with_context(|| format!("Qdrant configuration missing for {collection}"))?;
-    let vector = config
-        .params
-        .as_ref()
-        .and_then(|params| params.vectors_config.as_ref())
-        .and_then(|config| match config.config.as_ref()? {
-            vectors_config::Config::ParamsMap(vectors) => vectors.map.get(embeddings::MODEL),
-            vectors_config::Config::Params(_) => None,
-        })
-        .with_context(|| {
-            format!(
-                "Qdrant collection {collection} is missing {}",
-                embeddings::MODEL
-            )
-        })?;
+    let vector = embedding_vector(info).with_context(|| {
+        format!(
+            "Qdrant collection {collection} is missing {}",
+            embeddings::MODEL
+        )
+    })?;
     anyhow::ensure!(
-        vector.datatype() == Datatype::Turbo8,
-        "Qdrant collection {collection} must use the turbo8 embedding datatype"
+        vector.datatype() == Datatype::Turbo8
+            && vector.size == embeddings::DIMENSIONS as u64
+            && vector.distance() == Distance::Cosine,
+        "Qdrant collection {collection} has an incompatible {} vector",
+        embeddings::MODEL
     );
 
     if vector.memory() == VECTOR_MEMORY

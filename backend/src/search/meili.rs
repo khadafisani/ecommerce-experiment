@@ -115,43 +115,38 @@ impl Meili {
         Ok(Some(checked(response).await?.json().await?))
     }
 
-    pub(super) async fn prepare_user_vectors(
+    pub(super) async fn prepare_user_vectors_page(
         &self,
         index: &str,
         embedder: &str,
-    ) -> anyhow::Result<()> {
-        const PAGE_SIZE: usize = 4096;
-        let mut offset = 0;
-        loop {
-            let path = format!(
-                "indexes/{index}/documents?fields=id&retrieveVectors=true&offset={offset}&limit={PAGE_SIZE}"
-            );
-            let response = self.request(Method::GET, &path, None).await?;
-            let page: Documents = checked(response).await?.json().await?;
-            let count = page.results.len();
-            // An existing document must supply a vector or explicitly opt out before settings can enable a user-provided embedder.
-            let updates: Vec<_> = page
-                .results
-                .into_iter()
-                .filter(|doc| doc._vectors.get(embedder).is_none())
-                .map(|mut doc| {
-                    doc._vectors[embedder] = Value::Null;
-                    json!({"id":doc.id,"_vectors":doc._vectors})
-                })
-                .collect();
-            if !updates.is_empty() {
-                self.write(
-                    Method::PUT,
-                    &format!("indexes/{index}/documents"),
-                    &Value::Array(updates),
-                )
-                .await?;
-            }
-            if count < PAGE_SIZE {
-                return Ok(());
-            }
-            offset += count;
+        offset: usize,
+    ) -> anyhow::Result<Option<usize>> {
+        const PAGE_SIZE: usize = 512;
+        let path = format!(
+            "indexes/{index}/documents?fields=id&retrieveVectors=true&offset={offset}&limit={PAGE_SIZE}"
+        );
+        let response = self.request(Method::GET, &path, None).await?;
+        let page: Documents = checked(response).await?.json().await?;
+        let count = page.results.len();
+        // Existing documents must explicitly opt out before registering a user-provided embedder.
+        let updates: Vec<_> = page
+            .results
+            .into_iter()
+            .filter(|doc| doc._vectors.get(embedder).is_none())
+            .map(|mut doc| {
+                doc._vectors[embedder] = Value::Null;
+                json!({"id":doc.id,"_vectors":doc._vectors})
+            })
+            .collect();
+        if !updates.is_empty() {
+            self.write(
+                Method::PUT,
+                &format!("indexes/{index}/documents"),
+                &Value::Array(updates),
+            )
+            .await?;
         }
+        Ok((count == PAGE_SIZE).then_some(offset + count))
     }
 
     pub(super) async fn configure(&self, index: &str, settings: &Value) -> anyhow::Result<()> {
