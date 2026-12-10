@@ -11,10 +11,10 @@ For recent changes and version history, see the [changelog](docs/CHANGELOG.md).
 | Component | Role |
 | --- | --- |
 | Rust 1.100.1 and Axum 0.8.9 | HTTP API and background workers |
-| Svelte 5.59.2, Vite, and Bun 1.4.5 | Storefront, merchant workspace, and admin workspace |
+| Svelte 5.60.2, Vite, and Bun 1.4.5 | Storefront, merchant workspace, and admin workspace |
 | MariaDB 12.3.4 | Products, stock, accounts, orders, and the transactional outbox |
 | Qdrant 1.20.3 | Submitted search, vector indexes, and recommendations |
-| Meilisearch 1.59.0 | Keyword and shop autocomplete |
+| Meilisearch 1.60.0 | Keyword and shop autocomplete |
 | Moka 0.12.16 | Bounded cache inside each backend process |
 
 ## Run locally
@@ -34,7 +34,7 @@ Install Rust with rustup and install the pinned Bun version. On Windows, install
 | --- | --- | --- |
 | MariaDB | `127.0.0.1:3306` | [MariaDB 12.3.4](https://mariadb.org/download/?t=mariadb&p=mariadb&r=12.3.4) |
 | Qdrant | `127.0.0.1:6333` for HTTP and `127.0.0.1:6334` for gRPC | [Qdrant v1.20.3](https://github.com/qdrant/qdrant/releases/tag/v1.20.3) |
-| Meilisearch | `127.0.0.1:7700` | [Meilisearch v1.59.0](https://github.com/meilisearch/meilisearch/releases/tag/v1.59.0) |
+| Meilisearch | `127.0.0.1:7700` | [Meilisearch v1.60.0](https://github.com/meilisearch/meilisearch/releases/tag/v1.60.0) |
 
 On Windows, you can run Qdrant and Meilisearch natively. Start them from directories where they can persist their data. See the [Qdrant configuration example](docs/PROJECT.md#qdrant-configuration). For Meilisearch, this command gives the indexer a 512 MiB working memory budget and two threads.
 

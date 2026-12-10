@@ -497,7 +497,8 @@ impl Llama {
     where
         P: AsRef<::std::ffi::OsStr>,
     {
-        let library = ::libloading::Library::new(path)?;
+        // libloading 0.9 accepts the OS string rather than the generic wrapper.
+        let library = ::libloading::Library::new(path.as_ref())?;
         Self::from_library(library)
     }
     pub unsafe fn from_library<L>(library: L) -> Result<Self, ::libloading::Error>

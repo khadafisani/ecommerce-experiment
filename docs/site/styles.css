@@ -2,15 +2,33 @@
 @source inline("sr-only");
 
 :root {
+  color-scheme: dark;
+  --paper: #111a19;
+  --surface: #182322;
+  --ink: #edf5f2;
+  --muted: #bacbc6;
+  --teal: #7cddc6;
+  --accent-ink: #102521;
+  --wash: #223632;
+  --line: #40524f;
+  --github: #fff;
+  --code: #101817;
+  --code-ink: #edf5f2;
+  --header-height: 4.5rem;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
   --paper: #faf9f5;
-  --white: #fff;
+  --surface: #fff;
   --ink: #202d2c;
   --muted: #4c605c;
   --teal: #12685f;
+  --accent-ink: #fff;
   --wash: #e8f1ed;
   --line: #d9e1dc;
+  --github: #000;
   --code: #202d2c;
-  --header-height: 4.5rem;
 }
 
 @layer base {
@@ -22,17 +40,28 @@
 }
 
 @layer components {
-  .skip-link { @apply fixed top-3 left-3 z-50 -translate-y-24 rounded bg-(--white) p-3 focus:translate-y-0; }
-  .site-header { @apply sticky top-0 z-20 flex min-h-17 items-center justify-between border-b border-(--line) bg-(--white) px-5 lg:min-h-18 lg:px-12; }
-  .brand { @apply flex items-center gap-2.25 font-bold text-(--ink) no-underline; }
+  .skip-link { @apply fixed top-3 left-3 z-50 -translate-y-24 rounded bg-(--surface) p-3 focus:translate-y-0; }
+  .site-header { @apply sticky top-0 z-20 flex min-h-17 items-center justify-between gap-2 border-b border-(--line) bg-(--surface) px-3 sm:px-5 lg:min-h-18 lg:px-12; }
+  .brand { @apply flex items-center gap-1.5 font-bold whitespace-nowrap text-(--ink) no-underline sm:gap-2.25; }
   .brand span { @apply text-xl text-(--teal); }
+  .header-actions { @apply flex items-center gap-2 lg:gap-8; }
   .primary-nav { @apply hidden items-center gap-8 text-sm font-semibold lg:flex; }
   .primary-nav a, .mobile-menu a { @apply text-(--muted) hover:text-(--teal); }
   .primary-nav a[aria-current], .mobile-menu a[aria-current] { @apply text-(--teal) underline decoration-2 underline-offset-5; }
+  .github-link { @apply inline-flex min-h-10 min-w-10 items-center justify-center gap-2 rounded px-2 text-sm font-semibold text-(--github) hover:bg-(--wash); }
+  .github-link span { @apply hidden lg:inline; }
+  .theme-toggle { @apply h-11 w-14 shrink-0 cursor-pointer rounded-full; }
+  .theme-track { @apply relative grid h-8 grid-cols-2 items-center rounded-full border border-(--line) bg-(--wash) px-0.75 text-center text-base leading-none text-(--muted); }
+  .theme-toggle:hover .theme-track { @apply border-(--teal); }
+  .theme-track::before { content: ""; @apply absolute top-1/2 left-1 size-5.5 -translate-y-1/2 rounded-full bg-(--teal) motion-safe:transition-transform; }
+  .theme-track > span { @apply relative; }
+  .theme-toggle[aria-checked="false"] .theme-track > :first-child,
+  .theme-toggle[aria-checked="true"] .theme-track > :last-child { @apply text-(--accent-ink); }
+  .theme-toggle[aria-checked="true"] .theme-track::before { @apply translate-x-6; }
   .mobile-menu { @apply lg:hidden; }
-  .mobile-menu summary { @apply cursor-pointer list-none rounded border border-(--line) px-3 py-2 text-sm font-semibold; }
+  .mobile-menu summary { @apply min-h-10 cursor-pointer list-none rounded border border-(--line) px-2.5 py-2 text-sm font-semibold hover:bg-(--wash); }
   .mobile-menu summary::-webkit-details-marker { display: none; }
-  .mobile-menu nav { @apply absolute inset-x-0 top-full grid max-h-[80dvh] gap-3 overflow-auto border-b border-(--line) bg-(--white) px-5 py-5 shadow-sm; }
+  .mobile-menu nav { @apply absolute inset-x-0 top-full grid max-h-[80dvh] gap-3 overflow-auto border-b border-(--line) bg-(--surface) px-5 py-5 shadow-sm; }
   .mobile-sections { @apply grid gap-3 border-t border-(--line) pt-4 pl-3; }
   .docs-layout { @apply mx-auto grid max-w-[90rem] lg:grid-cols-[15.75rem_minmax(0,1fr)]; }
   .docs-sidebar { @apply hidden border-r border-(--line) lg:block; }
@@ -47,7 +76,7 @@
   .eyebrow { @apply font-mono text-xs font-semibold tracking-wider text-(--teal) uppercase; }
   .page-lead h1 { @apply text-4xl leading-tight font-bold tracking-tight md:text-5xl; }
   .lead { @apply max-w-[46rem] text-base leading-relaxed text-(--muted) md:text-lg; }
-  .primary-action { @apply mt-1 rounded-md bg-(--teal) px-4 py-2.5 font-semibold text-(--white) hover:brightness-90; }
+  .primary-action { @apply mt-1 rounded-md bg-(--teal) px-4 py-2.5 font-semibold text-(--accent-ink) hover:brightness-90; }
   .prose { @apply text-base leading-relaxed text-(--muted); }
   .docs-section, .release-note { @apply border-b border-(--line) py-8 last:border-b-0 lg:py-9; }
   .prose :where(h2, h3) { @apply leading-snug font-bold tracking-tight text-(--ink); }
@@ -61,21 +90,21 @@
   .prose :not(pre) > code { @apply rounded bg-(--wash) px-1.25 py-0.5 font-mono text-[0.9em] text-(--ink); }
   .prose blockquote { @apply rounded-md border-l-3 border-(--teal) bg-(--wash) px-4 py-3 text-(--ink); }
   .prose blockquote p:last-child { @apply mb-0; }
-  .table-scroll { @apply max-w-full overflow-x-auto rounded-md border border-(--line) bg-(--white); }
+  .table-scroll { @apply max-w-full overflow-x-auto rounded-md border border-(--line) bg-(--surface); }
   .table-scroll table { @apply min-w-[36rem] w-full border-collapse text-left text-sm; }
   .table-scroll th { @apply bg-(--wash) px-4 py-3 font-semibold text-(--ink); }
   .table-scroll td { @apply border-t border-(--line) px-4 py-3 align-top; }
-  .code-block { @apply overflow-hidden rounded-md bg-(--code) text-(--white); }
-  .code-bar { @apply flex min-h-11 items-center justify-between gap-3 border-b border-white/15 px-4 py-2 font-mono text-xs text-(--wash); }
+  .code-block { @apply overflow-hidden rounded-md border border-(--line) bg-(--code) text-(--code-ink); }
+  .code-bar { @apply flex min-h-11 items-center justify-between gap-3 border-b border-white/15 px-4 py-2 font-mono text-xs; }
   .code-bar button { @apply cursor-pointer rounded border border-white/35 px-2 py-1 text-white hover:bg-white/15 focus-visible:outline-white; }
   .code-block pre { @apply max-w-full overflow-x-auto px-4 py-3 font-mono text-sm; }
   .code-block pre code { overflow-wrap: normal; }
-  .diagram { @apply grid gap-3 rounded-md border border-(--line) bg-(--white) p-4 sm:p-5.5; }
+  .diagram { @apply grid gap-3 rounded-md border border-(--line) bg-(--surface) p-4 sm:p-5.5; }
   .diagram-services { @apply grid gap-3 sm:grid-cols-2 xl:grid-cols-4; }
   .diagram-node { @apply grid content-center gap-1 rounded-md border border-(--line) bg-(--wash) px-3 py-3 text-center text-sm; }
   .diagram-connector { @apply mb-0 text-center text-sm font-semibold text-(--teal); }
   .diagram-background { @apply border-t border-dashed border-(--teal) pt-2; }
-  .diagram + p:has(> img) { @apply flex flex-wrap items-center gap-x-5 gap-y-3 rounded-md border border-(--line) bg-(--white) px-4 py-3; }
+  .diagram + p:has(> img) { @apply flex flex-wrap items-center gap-x-5 gap-y-3 rounded-md border border-(--line) bg-white px-4 py-3; }
   .diagram + p > img { @apply block shrink-0; }
   .version-row { @apply mt-2 flex flex-wrap items-center gap-3.5; }
   .version-row strong { @apply font-mono text-3xl; }

@@ -9,10 +9,10 @@ For recent changes and version history, see the [changelog](CHANGELOG.md).
 | Technology | Reason / Description |
 | --- | --- |
 | **Rust and Axum** | Rust provides memory safety without a garbage collector. Axum handles HTTP requests for the storefront and workspaces, while asynchronous I/O lets the backend serve other requests while waiting on MariaDB or a search service. The same backend runs search indexing workers and expires unpaid checkouts. |
-| **Svelte** | Builds the storefront, merchant workspace, and admin workspace. Svelte compiles components into targeted DOM updates, so interactions such as typing in search or changing a cart quantity update the affected UI. Vite provides the development server and production build, and Bun installs frontend dependencies and runs scripts. |
+| **Svelte 5.60.2** | Builds the storefront, merchant workspace, and admin workspace. Svelte compiles components into targeted DOM updates, so interactions such as typing in search or changing a cart quantity update the affected UI. Vite provides the development server and production build, and Bun installs frontend dependencies and runs scripts. |
 | **MariaDB** | Stores the authoritative catalog, stock, accounts, and orders. Transactions keep related checkout and stock changes consistent. Catalog changes record indexing work in the same transaction, so workers can retry updates to the search indexes after a failure. |
 | **Qdrant** | Searches shops and products after a shopper submits a query and ranks related listings for recommendations. With semantic search enabled, vector similarity can surface products even when their wording differs. MariaDB verifies live listing availability and pricing for recommendations. |
-| **Meilisearch** | Suggests keywords, aliases, and shop names as shoppers type. Prefix matching can complete partial words, and typo tolerance keeps suggestions useful when shoppers mistype. Ranking rules prioritize signals such as matched words, typos, and exactness. |
+| **Meilisearch 1.60.0** | Suggests keywords, aliases, and shop names as shoppers type. Prefix matching can complete partial words, and typo tolerance keeps suggestions useful when shoppers mistype. Ranking rules prioritize signals such as matched words, typos, and exactness. |
 | **Moka** | Caches recommendation IDs and category shortcuts in each backend process. Cache hits let repeat requests reuse those values without another service call for the cached data. Entries expire after 60 seconds, and each process has an 8 MiB serialized-entry budget. |
 
 [Qdrant recommendation queries](https://qdrant.tech/documentation/search/explore/#recommendation-api) · [Meilisearch bucket-sort ranking](https://www.meilisearch.com/blog/bucket-sort-guide)
@@ -105,22 +105,22 @@ Copy the [example environment file](../backend/.env.example) to `backend/.env` f
 | `DATABASE_POOL_MAX_CONNECTIONS` | `100` | Maximum MariaDB pool size per backend process. |
 | `BIND`, `APP_URL` | `127.0.0.1:8080`, `http://localhost:5173` | Backend listen address and exact browser origin, including the port. Use HTTPS for non-loopback origins. |
 | `JWT_SECRET` | Required | Use a randomly generated secret of at least 32 bytes for browser sessions. |
-| `QDRANT_GRPC_URL`, `QDRANT_API_KEY` | `http://127.0.0.1:6334`, unset | Qdrant endpoint and key when authentication is enabled. |
-| `MEILI_URL`, `MEILI_KEY` | `http://127.0.0.1:7700`, unset | Meilisearch endpoint and key when authentication is enabled. The backend key needs search, index creation, settings, document writes and deletes, and task reads. |
+| `QDRANT_GRPC_URL`, `QDRANT_API_KEY` | `http://127.0.0.1:6334`, optional | Qdrant endpoint and key when authentication is enabled. |
+| `MEILI_URL`, `MEILI_KEY` | `http://127.0.0.1:7700`, optional | Meilisearch endpoint and key when authentication is enabled. The backend key needs search, index creation, settings, document writes and deletes, and task reads. |
 | `SEARCH_NAMESPACE` | `tosca_market` | Prefix for search indexes and collections. Use a distinct namespace per catalog and the same one for replicas of that catalog. |
 | `RECOMMENDATIONS_ENABLED` | `false` | Enables personalized recommendations and initializes EmbeddingGemma 2 for listing embeddings. |
 | `SEMANTIC_SEARCH_ENABLED` | `false` | Enables semantic fallback and background EmbeddingGemma 2 work for canonical products and autocomplete phrases. |
 | `EMBEDDINGS_DEVICE` | `vulkan` | EmbeddingGemma execution device. Also accepts `cpu`. |
-| `GEMMA_LLAMA_DIR`, `GEMMA_MODEL_PATH` | unset, `backend/embedding-assets/gemma-q4.gguf` | Pinned Prism Vulkan DLL directory and optional text-only Q4_K_M model path. |
+| `GEMMA_LLAMA_DIR`, `GEMMA_MODEL_PATH` | optional, `backend/embedding-assets/gemma-q4.gguf` | Pinned Prism Vulkan DLL directory and optional text-only Q4_K_M model path. |
 | `SEARCH_GLINER_MODE` | `local` on Windows x64, `http` elsewhere | Selects the in-process OpenVINO extractor or the separate HTTP worker. |
 | `GLINER_ASSET_DIR` | `backend/gliner-assets` | Optional asset directory for the local GLiNER model and runtime. |
-| `SEARCH_GLINER_URL`, `SEARCH_GLINER_FALLBACK_URL` | `http://127.0.0.1:11439`, unset | Primary and optional fallback endpoints for HTTP extraction. |
+| `SEARCH_GLINER_URL`, `SEARCH_GLINER_FALLBACK_URL` | `http://127.0.0.1:11439`, optional | Primary and optional fallback endpoints for HTTP extraction. |
 | `SWAGGER_ENABLED` | `false` | Enables Swagger UI and its OpenAPI JSON endpoint. |
-| `ADMIN_EMAIL`, `ADMIN_PASSWORD` | Unset | Set both to seed an administrator. |
-| `SMTP_URL`, `SMTP_FROM` | Unset | SMTP server and sender for account recovery emails. |
+| `ADMIN_EMAIL`, `ADMIN_PASSWORD` | optional | Set both to seed an administrator. |
+| `SMTP_URL`, `SMTP_FROM` | optional | SMTP server and sender for account recovery emails. |
 | `TAX_BASIS_POINTS` | `0` | Checkout tax rate in basis points. For example, `1100` is 11%. |
 | `PAYMENT_HOLD_HOURS` | `24` | Hours before unpaid checkout stock is released, from 1 to 720. |
-| `MANUAL_PAYMENT_INSTRUCTIONS` | Unset | Text shown to buyers who need to complete manual payment. |
+| `MANUAL_PAYMENT_INSTRUCTIONS` | optional | Text shown to buyers who need to complete manual payment. |
 | `DEMO_CATALOG`, `ALLOW_TEST_ACCOUNTS` | Both `false` | Seeds a sample catalog at startup or enables fixture sign-in on a local test database. |
 
 ## Qdrant configuration

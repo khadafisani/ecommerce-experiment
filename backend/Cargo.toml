@@ -38,7 +38,7 @@ reqwest = { version = "0.13.5", default-features = false, features = [
     "json",
     "native-tls-no-alpn",
 ] }
-lettre = { version = "0.11.24", features = ["tokio1-native-tls"] }
+lettre = { version = "0.11.26", features = ["tokio1-native-tls"] }
 hex = "0.4"
 img4avif = { version = "0.7", default-features = false }
 tempfile = "3"
@@ -56,7 +56,7 @@ zstd = { version = "0.14", default-features = false }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "api-31", "download-binaries", "copy-dylibs", "tls-native"] }
 openvino = { version = "=0.11.2", features = ["runtime-linking"] }
 openvino-sys = { version = "=0.11.2", features = ["runtime-linking"] }
-libloading = "0.8"
+libloading = "0.9"
 regex = "1"
 tokenizers = { version = "=0.23.2", default-features = false, features = ["onig"] }
 

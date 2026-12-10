@@ -1,3 +1,23 @@
+const themeToggle = document.querySelector("[data-theme-toggle]");
+const root = document.documentElement;
+
+function updateThemeToggle() {
+  themeToggle.setAttribute("aria-checked", String(root.dataset.theme === "dark"));
+}
+
+updateThemeToggle();
+themeToggle.hidden = false;
+themeToggle.addEventListener("click", () => {
+  const theme = root.dataset.theme === "dark" ? "light" : "dark";
+  root.dataset.theme = theme;
+  updateThemeToggle();
+  try {
+    localStorage.setItem("tosca-docs-theme", theme);
+  } catch {
+    // The toggle still works when the browser blocks storage.
+  }
+});
+
 const copyStatus = document.querySelector("#copy-status");
 
 if (navigator.clipboard?.writeText) {
