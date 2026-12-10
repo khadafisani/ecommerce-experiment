@@ -1,5 +1,7 @@
 <!-- Rust Project, Creative Commons Attribution (CC-BY). Source: https://raw.githubusercontent.com/rust-lang/rust-artwork/main/logo/rust-logo.svg -->
-<svg version="1.1" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 106 106" width="28.00" height="28">
+<svg version="1.1" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="44" height="38" viewBox="0 0 44 38">
+  <rect x="0.5" y="0.5" width="43" height="37" rx="6" fill="#f6f8fa" stroke="#d0d7de"/>
+  <svg x="8" y="5" width="28" height="28" viewBox="0 0 106 106">
 <g id="logo" transform="translate(53, 53)">
   <path id="r" transform="translate(0.5, 0.5)" stroke="black" stroke-width="1" stroke-linejoin="round" d="
     M -9,-15 H 4 C 12,-15 12,-7 4,-7 H -9 Z
@@ -59,4 +61,5 @@
     <use xlink:href="#hole" transform="rotate(288)" />
   </mask>
 </g>
+  </svg>
 </svg>
