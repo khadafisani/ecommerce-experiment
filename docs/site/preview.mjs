@@ -1,5 +1,5 @@
 import { createServer } from "node:http";
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 
 const dist = new URL("./dist/", import.meta.url);
 const host = "127.0.0.1";
@@ -13,6 +13,12 @@ const routes = new Map([
 ]);
 
 await readFile(new URL("styles.css", dist));
+const logoDirectory = "assets/system-flow/";
+for (const name of await readdir(new URL(logoDirectory, dist))) {
+  if (!name.endsWith(".svg")) continue;
+  const path = `${logoDirectory}${name}`;
+  routes.set(`/${path}`, [path, "image/svg+xml"]);
+}
 createServer(async (request, response) => {
   const path = new URL(request.url, "http://localhost").pathname;
   const route = routes.get(path);

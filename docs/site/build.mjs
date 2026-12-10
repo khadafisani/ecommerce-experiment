@@ -1,9 +1,10 @@
-import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import { copyFile, cp, mkdir, readFile, writeFile } from "node:fs/promises";
 import { posix } from "node:path";
 import MarkdownIt from "markdown-it";
 
 const root = new URL("../../", import.meta.url);
 const dist = new URL("./dist/", import.meta.url);
+const flowLogos = "assets/system-flow/";
 const repo = "https://github.com/khadafisani/ecommerce-experiment";
 const md = new MarkdownIt();
 const escape = md.utils.escapeHtml;
@@ -175,7 +176,7 @@ const documentation = page("Documentation", "Documentation", `
       <div class="prose">
         ${docsSection(0, technical(ref("What the marketplace does")))}
         ${docsSection(1, local(requiredSection(quickstart, "Run locally")))}
-        ${docsSection(2, local(requiredSection(quickstart, "Stack")) + technical(ref("How the system fits together")) + `<h3 id="why-i-chose-this-stack">Why I chose this stack</h3>${technical(ref("Why I chose this stack"))}`)}
+        ${docsSection(2, local(requiredSection(quickstart, "Stack")) + technical(ref("How the system fits together")) + technical(`### Technology stack\n\n${ref("Technology stack")}`))}
         ${docsSection(3, technical(ref("Models and GPU setup")))}
         ${docsSection(4, `<h3 id="backend-environment-variables">Backend environment variables</h3>${technical(ref("Backend environment variables"))}<h3 id="qdrant-configuration">Qdrant configuration</h3>${technical(ref("Qdrant configuration"))}`)}
         ${docsSection(5, technical(ref("Local development options")))}
@@ -225,4 +226,5 @@ await Promise.all([
   writeFile(new URL("index.html", dist), documentation),
   writeFile(new URL("changelog.html", dist), changelogPage),
   copyFile(new URL("site.js", import.meta.url), new URL("site.js", dist)),
+  cp(new URL(`docs/${flowLogos}`, root), new URL(flowLogos, dist), { recursive: true }),
 ]);

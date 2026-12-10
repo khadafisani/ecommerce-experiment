@@ -4,18 +4,18 @@ Tosca Market is an Indonesian marketplace experiment. It follows a purchase from
 
 For recent changes and version history, see the [changelog](CHANGELOG.md).
 
-## Why I chose this stack
+## Technology stack
 
-| Technology | Why I chose it |
+| Technology | Reason / Description |
 | --- | --- |
-| **Rust and Axum** | I wanted to see what Rust could do for response time, CPU use, and memory use in a real web API. Axum gave me a way to build HTTP handlers and background jobs in the same backend while learning Rust. |
-| **Svelte** | I wanted the storefront to feel responsive and keep the browser work lightweight. Svelte let me explore that through a compiled frontend with a small amount of application code. |
-| **MariaDB** | Checkout, stock reservations, and order changes need transactions. MariaDB also gives the search workers a durable outbox in the same database as the original changes. |
-| **Qdrant** | Qdrant is Rust-based and gives me a built-in recommendation query, memory tiers to experiment with, and a dashboard for inspecting collections and indexing. I use it as a secondary search and vector store. |
-| **Meilisearch** | I wanted a Rust-based search engine that was quick to set up for autocomplete. Its bucket-sort ranking rules let me prioritize signals such as matched words, typos, and exactness. It also serves as a secondary index. |
-| **Moka** | The backend caches recommendation IDs and category shortcuts in process. The cache has a 60-second TTL and an 8 MiB serialized-entry budget per backend process. |
+| **Rust and Axum** | Rust provides memory safety without a garbage collector. Axum handles HTTP requests for the storefront and workspaces, while asynchronous I/O lets the backend serve other requests while waiting on MariaDB or a search service. The same backend runs search indexing workers and expires unpaid checkouts. |
+| **Svelte** | Builds the storefront, merchant workspace, and admin workspace. Svelte compiles components into targeted DOM updates, so interactions such as typing in search or changing a cart quantity update the affected UI. Vite provides the development server and production build, and Bun installs frontend dependencies and runs scripts. |
+| **MariaDB** | Stores the authoritative catalog, stock, accounts, and orders. Transactions keep related checkout and stock changes consistent. Catalog changes record indexing work in the same transaction, so workers can retry updates to the search indexes after a failure. |
+| **Qdrant** | Searches shops and products after a shopper submits a query and ranks related listings for recommendations. With semantic search enabled, vector similarity can surface products even when their wording differs. MariaDB verifies live listing availability and pricing for recommendations. |
+| **Meilisearch** | Suggests keywords, aliases, and shop names as shoppers type. Prefix matching can complete partial words, and typo tolerance keeps suggestions useful when shoppers mistype. Ranking rules prioritize signals such as matched words, typos, and exactness. |
+| **Moka** | Caches recommendation IDs and category shortcuts in each backend process. Cache hits let repeat requests reuse those values without another service call for the cached data. Entries expire after 60 seconds, and each process has an 8 MiB serialized-entry budget. |
 
-I’m interested in measuring these tradeoffs as catalog size and traffic grow. [Qdrant recommendation queries](https://qdrant.tech/documentation/search/explore/#recommendation-api), [Meilisearch bucket-sort ranking](https://www.meilisearch.com/blog/bucket-sort-guide)
+[Qdrant recommendation queries](https://qdrant.tech/documentation/search/explore/#recommendation-api) · [Meilisearch bucket-sort ranking](https://www.meilisearch.com/blog/bucket-sort-guide)
 
 ## What the marketplace does
 
@@ -42,6 +42,8 @@ flowchart TB
     Worker -->|Keyword phrases, aliases, and shop names| Meili
     Worker -->|Listing, shop, and canonical projections| Qdrant
 ```
+
+![Rust](assets/system-flow/rust.svg) ![Axum](assets/system-flow/axum.svg) ![MariaDB](assets/system-flow/mariadb.svg) ![Meilisearch](assets/system-flow/meilisearch.svg) ![Qdrant](assets/system-flow/qdrant.svg)
 
 - **While typing**, Meilisearch suggests short keyword phrases, aliases, and shop names. Prefix and typo-tolerant matches come first. With semantic search enabled, a multiword query can fall back to EmbeddingGemma 2 similarity when lexical keyword matching finds nothing.
 - **On Enter**, Qdrant searches shops and tries canonical product groups first for products. A canonical group represents a product that may be sold by several merchants. MariaDB checks which listings in the group are visible and whether their variants match the query. When that path yields no eligible product results, the backend searches the Qdrant listing index directly.

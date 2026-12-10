@@ -75,6 +75,8 @@
   .diagram-node { @apply grid content-center gap-1 rounded-md border border-(--line) bg-(--wash) px-3 py-3 text-center text-sm; }
   .diagram-connector { @apply mb-0 text-center text-sm font-semibold text-(--teal); }
   .diagram-background { @apply border-t border-dashed border-(--teal) pt-2; }
+  .diagram + p:has(> img) { @apply flex flex-wrap items-center gap-x-5 gap-y-3 rounded-md border border-(--line) bg-(--white) px-4 py-3; }
+  .diagram + p > img { @apply block shrink-0; }
   .version-row { @apply mt-2 flex flex-wrap items-center gap-3.5; }
   .version-row strong { @apply font-mono text-3xl; }
   .status { @apply rounded-full bg-(--wash) px-3 py-1 text-sm font-semibold text-(--teal); }
