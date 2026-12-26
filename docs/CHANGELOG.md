@@ -2,6 +2,10 @@
 
 A record of the marketplace’s search, model, API, and product changes. Entries use Git commit dates.
 
+## 0.3.2
+
+- Replaced EmbeddingGemma 2 with Granite Embedding 97M Multilingual R2 (Q8_0, 384-dimensional CLS embeddings) on llama.cpp with full Vulkan offload. Existing listing, canonical product, and keyword vectors migrate in the background through the --migrate-granite command.
+
 ## 0.3.1
 
 ### Dependency upgrades
@@ -19,7 +23,7 @@ A record of the marketplace’s search, model, API, and product changes. Entries
 ### Other changes
 
 - Made minor documentation updates.
-- Updated Meilisearch to `1.60.0`.
+- Updated Meilisearch to `1.60.2`.
 - Updated the API and bundled OpenAPI specification to `0.3.1`.
 
 ## 0.3.0
@@ -43,7 +47,7 @@ For local setup and upgrade steps, see [Models and GPU setup](PROJECT.md#models-
 - Updated the frontend to Svelte `5.60.2` and Vite `8.4.2`, and refreshed the Svelte Vite plugin, `svelte-check`, and Lucide icons.
 - Updated Serde, `serde_json`, and `lettre`. Upgraded `libloading` to `0.9.1` and adapted the Windows DLL binding to its new API.
 - Added the GitHub mark and a light and dark theme switch to the docs header. Dark mode is the default, and the site remembers the reader’s choice.
-- Updated the technology stack and environment variable documentation, added service logos to the architecture diagram, and updated the local setup guide to Meilisearch `1.60.0`.
+- Updated the technology stack and environment variable documentation, added service logos to the architecture diagram, and updated the local setup guide to Meilisearch `1.60.2`.
 
 [View commits `475dcca`–`1ec1d6f`](https://github.com/khadafisani/ecommerce-experiment/compare/7a03e7fb0e73faa58e6061ea2d2eb671aaeba849..1ec1d6ff11a8c3db8a5c3b41a4caa94ba2d5ef54)
 

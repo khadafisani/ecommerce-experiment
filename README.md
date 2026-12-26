@@ -8,14 +8,14 @@ For recent changes and version history, see the [changelog](docs/CHANGELOG.md).
 
 ## Stack
 
-| Component | Role |
-| --- | --- |
-| Rust 1.100.1 and Axum 0.8.9 | HTTP API and background workers |
-| Svelte 5.60.2, Vite, and Bun 1.4.5 | Storefront, merchant workspace, and admin workspace |
-| MariaDB 12.3.4 | Products, stock, accounts, orders, and the transactional outbox |
-| Qdrant 1.20.3 | Submitted search, vector indexes, and recommendations |
-| Meilisearch 1.60.0 | Keyword and shop autocomplete |
-| Moka 0.12.16 | Bounded cache inside each backend process |
+| Component                          | Role                                                            |
+| ---------------------------------- | --------------------------------------------------------------- |
+| Rust 1.100.1 and Axum 0.8.9        | HTTP API and background workers                                 |
+| Svelte 5.60.2, Vite, and Bun 1.4.5 | Storefront, merchant workspace, and admin workspace             |
+| MariaDB 12.3.4                     | Products, stock, accounts, orders, and the transactional outbox |
+| Qdrant 1.21.0                      | Submitted search, vector indexes, and recommendations           |
+| Meilisearch 1.60.2                 | Keyword and shop autocomplete                                   |
+| Moka 0.12.16                       | Bounded cache inside each backend process                       |
 
 ## Run locally
 
@@ -30,11 +30,11 @@ Install Rust with rustup and install the pinned Bun version. On Windows, install
 
 ### 2. Start the databases
 
-| Service | Local address | Download |
-| --- | --- | --- |
-| MariaDB | `127.0.0.1:3306` | [MariaDB 12.3.4](https://mariadb.org/download/?t=mariadb&p=mariadb&r=12.3.4) |
-| Qdrant | `127.0.0.1:6333` for HTTP and `127.0.0.1:6334` for gRPC | [Qdrant v1.20.3](https://github.com/qdrant/qdrant/releases/tag/v1.20.3) |
-| Meilisearch | `127.0.0.1:7700` | [Meilisearch v1.60.0](https://github.com/meilisearch/meilisearch/releases/tag/v1.60.0) |
+| Service     | Local address                                           | Download                                                                               |
+| ----------- | ------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| MariaDB     | `127.0.0.1:3306`                                        | [MariaDB 12.3.4](https://mariadb.org/download/?t=mariadb&p=mariadb&r=12.3.4)           |
+| Qdrant      | `127.0.0.1:6333` for HTTP and `127.0.0.1:6334` for gRPC | [Qdrant v1.21.0](https://github.com/qdrant/qdrant/releases/tag/v1.21.0)                |
+| Meilisearch | `127.0.0.1:7700`                                        | [Meilisearch v1.60.2](https://github.com/meilisearch/meilisearch/releases/tag/v1.60.2) |
 
 On Windows, you can run Qdrant and Meilisearch natively. Start them from directories where they can persist their data. See the [Qdrant configuration example](docs/PROJECT.md#qdrant-configuration). For Meilisearch, this command gives the indexer a 512 MiB working memory budget and two threads.
 
@@ -58,7 +58,7 @@ Copy-Item .env.example .env
 - Match `APP_URL` to the storefront origin you open in the browser. The Vite default is `http://localhost:5173`.
 - Set `QDRANT_GRPC_URL` and `MEILI_URL` if the service addresses differ from the example. Set their API keys if enabled and use a distinct `SEARCH_NAMESPACE` for each catalog sharing these services.
 
-For local named-entity recognition on Windows x64 with Intel Arc, run `.\setup-gliner.ps1` from `backend/` before starting the API. Semantic search and recommendations also need the EmbeddingGemma assets and the pinned llama.cpp runtime. The local models load inside the backend process. [Model setup and upgrade steps](docs/PROJECT.md#models-and-gpu-setup)
+For local named-entity recognition on Windows x64 with Intel Arc, run `.\setup-gliner.ps1` from `backend/` before starting the API. Semantic search and recommendations also need the Granite Embedding 97M R2 assets and the pinned llama.cpp runtime. The local models load inside the backend process. [Model setup and upgrade steps](docs/PROJECT.md#models-and-gpu-setup)
 
 ```powershell
 cargo run --release --locked

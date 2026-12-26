@@ -28,7 +28,6 @@ mod ffi;
 
 const CONTEXT: usize = 8192;
 const MAX_TOKENS: usize = 384;
-const OUTPUT_DIMENSIONS: usize = 768;
 const DLL_FLAGS: u32 = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
 static API: Mutex<Option<Arc<Api>>> = Mutex::new(None);
 
@@ -99,16 +98,17 @@ unsafe impl Send for Engine {}
 
 impl Engine {
     pub(in crate::embeddings) fn load(device: Device) -> Result<Self> {
-        let directory = env::var_os("GEMMA_LLAMA_DIR")
+        let directory = env::var_os("GRANITE_LLAMA_DIR")
+            .or_else(|| env::var_os("GEMMA_LLAMA_DIR"))
             .map(PathBuf::from)
-            .context("set GEMMA_LLAMA_DIR to the pinned Prism llama.cpp Vulkan release")?;
+            .context("set GRANITE_LLAMA_DIR to the pinned Prism llama.cpp Vulkan release")?;
         let directory = std::path::absolute(directory)?;
-        let path = env::var_os("GEMMA_MODEL_PATH")
+        let path = env::var_os("GRANITE_MODEL_PATH")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("embedding-assets/gemma-q4.gguf")
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("embedding-assets/granite-q8.gguf")
             });
-        let path = CString::new(path.to_str().context("Gemma model path must be UTF-8")?)?;
+        let path = CString::new(path.to_str().context("Granite model path must be UTF-8")?)?;
         let api = Api::load(&directory)?;
         // Every by-value C struct here comes from the same release as the runtime DLLs.
         unsafe {
@@ -128,7 +128,7 @@ impl Engine {
             }
             params.devices = devices.as_mut_ptr();
             let model = NonNull::new(api.llama.llama_model_load_from_file(path.as_ptr(), params))
-                .context("loading the text-only EmbeddingGemma 2 GGUF")?;
+                .context("loading the Granite Q8_0 GGUF")?;
             let mut engine = Self {
                 api,
                 model,
@@ -137,8 +137,8 @@ impl Engine {
             };
             let llama = &engine.api.llama;
             ensure!(
-                llama.llama_model_n_embd_out(model.as_ptr()) == OUTPUT_DIMENSIONS as i32,
-                "expected the 768d Gemma projection"
+                llama.llama_model_n_embd_out(model.as_ptr()) == DIMENSIONS as i32,
+                "expected the 384d Granite embedding"
             );
             let mut config = llama.llama_context_default_params();
             config.n_ctx = CONTEXT as u32;
@@ -147,26 +147,25 @@ impl Engine {
             config.n_seq_max = BATCH_SIZE as u32;
             config.embeddings = true;
             config.kv_unified = true;
-            config.pooling_type = ffi::llama_pooling_type_LLAMA_POOLING_TYPE_MEAN;
+            config.pooling_type = ffi::llama_pooling_type_LLAMA_POOLING_TYPE_CLS;
             config.type_k = ffi::ggml_type_GGML_TYPE_F32;
             config.type_v = ffi::ggml_type_GGML_TYPE_F32;
             engine.context = Some(
                 NonNull::new(llama.llama_init_from_model(model.as_ptr(), config))
-                    .context("creating the Gemma inference context")?,
+                    .context("creating the Granite inference context")?,
             );
-            engine.batch = Some(llama.llama_batch_init(CONTEXT as i32, 0, 1));
+            engine.batch = Some(llama.llama_batch_init(CONTEXT as i32, 0, BATCH_SIZE as i32));
             Ok(engine)
         }
     }
-
     pub(in crate::embeddings) fn embed(&mut self, inputs: &[String]) -> Result<Vec<Vec<f32>>> {
         ensure!(
             !inputs.is_empty() && inputs.len() <= BATCH_SIZE,
-            "invalid Gemma batch size"
+            "invalid Granite batch size"
         );
         let model = self.model.as_ptr();
-        let context = self.context.context("missing Gemma context")?.as_ptr();
-        let batch = self.batch.as_mut().context("missing Gemma batch")?;
+        let context = self.context.context("missing Granite context")?.as_ptr();
+        let batch = self.batch.as_mut().context("missing Granite batch")?;
         let llama = &self.api.llama;
         // Every batch slot owns storage for one sequence ID. Each position below
         // is at most MAX_TOKENS * BATCH_SIZE, which fits the allocated batch.
@@ -191,7 +190,7 @@ impl Engine {
                 );
                 ensure!(
                     count > 0 && count as usize <= tokens.len(),
-                    "Gemma tokenization failed"
+                    "Granite tokenization failed"
                 );
                 tokens.truncate(count as usize);
                 if tokens.len() > MAX_TOKENS {
@@ -209,22 +208,22 @@ impl Engine {
                 }
             }
             let result = llama.llama_encode(context, *batch);
-            ensure!(result == 0, "Gemma inference failed ({result})");
+            ensure!(result == 0, "Granite inference failed ({result})");
             (0..inputs.len())
                 .map(|sequence| {
                     let embedding = llama.llama_get_embeddings_seq(context, sequence as i32);
-                    ensure!(!embedding.is_null(), "missing Gemma embedding");
-                    let prefix = slice::from_raw_parts(embedding, DIMENSIONS);
-                    let norm = prefix
+                    ensure!(!embedding.is_null(), "missing Granite embedding");
+                    let values = slice::from_raw_parts(embedding, DIMENSIONS);
+                    let norm = values
                         .iter()
                         .map(|value| f64::from(*value).powi(2))
                         .sum::<f64>()
                         .sqrt();
                     ensure!(
                         norm.is_finite() && norm > 0.0,
-                        "invalid Gemma embedding norm"
+                        "invalid Granite embedding norm"
                     );
-                    Ok(prefix
+                    Ok(values
                         .iter()
                         .map(|value| (f64::from(*value) / norm) as f32)
                         .collect())

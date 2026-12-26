@@ -20,5 +20,7 @@ amazon_products.csv
 **/import-amazon.ps1
 /backend/import-food.py
 *.parquet
+*.7z
 command.txt
 kernel.errors.txt
+/reports/granite-embedding-97m-vs-embeddinggemma2-20261226/

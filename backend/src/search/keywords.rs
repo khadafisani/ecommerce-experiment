@@ -120,16 +120,20 @@ fn embedder_settings() -> Value {
     }}})
 }
 
-pub(super) async fn has_legacy_embedder(search: &Search) -> anyhow::Result<bool> {
-    Ok(search
-        .meili
-        .index_settings(&search.keywords)
-        .await?
-        .is_some_and(|settings| {
-            settings["embedders"]
-                .get(embeddings::LEGACY_MODEL)
-                .is_some()
-        }))
+pub(super) async fn legacy_embedders(search: &Search) -> anyhow::Result<Vec<String>> {
+    let Some(settings) = search.meili.index_settings(&search.keywords).await? else {
+        return Ok(Vec::new());
+    };
+    Ok(settings["embedders"]
+        .as_object()
+        .map(|embedders| {
+            embedders
+                .keys()
+                .filter(|name| name.as_str() != embeddings::MODEL)
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default())
 }
 
 pub(super) async fn prepare_embedder(search: &Search, offset: &mut usize) -> anyhow::Result<bool> {
@@ -154,7 +158,15 @@ pub(super) async fn prepare_embedder(search: &Search, offset: &mut usize) -> any
     }
     // Start a fresh pass if writes during pagination left a document unprepared.
     *offset = 0;
-    desired["embedders"][embeddings::LEGACY_MODEL] = Value::Null;
+    if let Some(settings) = search.meili.index_settings(&search.keywords).await?
+        && let Some(embedders) = settings["embedders"].as_object()
+    {
+        for name in embedders.keys() {
+            if name != embeddings::MODEL {
+                desired["embedders"][name] = Value::Null;
+            }
+        }
+    }
     search.meili.configure(&search.keywords, &desired).await?;
     tracing::info!(index = %search.keywords, "keyword embedder ready");
     Ok(true)
@@ -591,7 +603,7 @@ pub(super) async fn embed_pending(
 pub(super) async fn publish(
     conn: &mut MySqlConnection,
     search: &Search,
-    legacy_embedder: bool,
+    legacy_embedders: &[String],
 ) -> anyhow::Result<bool> {
     let rows: Vec<KeywordDocument> = sqlx::query_as(
         "SELECT k.id,k.phrase,k.demand,k.aliases,
@@ -626,8 +638,8 @@ pub(super) async fn publish(
                 "embeddings":embedding.map(|vector| vec![vector]).unwrap_or_default(),
                 "regenerate":false,
             }});
-            if legacy_embedder {
-                document["_vectors"][embeddings::LEGACY_MODEL] = Value::Null;
+            for name in legacy_embedders {
+                document["_vectors"][name] = Value::Null;
             }
             documents.push(document);
         } else {

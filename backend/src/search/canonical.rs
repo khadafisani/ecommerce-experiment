@@ -1,6 +1,5 @@
 use std::{collections::HashMap, time::Duration};
 
-use anyhow::Context;
 use qdrant_client::qdrant::ScoredPoint;
 use sqlx::{Connection, MySql, MySqlConnection, MySqlPool, QueryBuilder};
 
@@ -45,9 +44,9 @@ pub(super) async fn prepare(db: &MySqlPool, search: &Search) -> anyhow::Result<(
     let mut conn = MySqlConnection::connect_with(&db.connect_options()).await?;
     if try_lock(&mut conn).await? {
         ensure(&mut conn, search).await?;
-        let legacy_embedder = keywords::has_legacy_embedder(search).await?;
+        let legacy_embedders = keywords::legacy_embedders(search).await?;
         loop {
-            let keywords = keywords::publish(&mut conn, search, legacy_embedder).await?;
+            let keywords = keywords::publish(&mut conn, search, &legacy_embedders).await?;
             let products = publish(&mut conn, search).await?;
             if !keywords && !products {
                 break;
@@ -83,8 +82,8 @@ async fn session(db: &MySqlPool, search: &Search, extractor: &mut Extractor) -> 
     let mut last_check = None;
     let mut last_cleanup = None;
     let mut catalog_retry_at = tokio::time::Instant::now();
-    let mut keyword_embedder_ready = false;
-    let mut legacy_embedder = keywords::has_legacy_embedder(search).await?;
+    let mut keyword_embedder_ready = !search.hybrid;
+    let mut legacy_embedders = keywords::legacy_embedders(search).await?;
     let mut keyword_offset = 0;
     let mut keyword_retry_at = catalog_retry_at;
     loop {
@@ -112,11 +111,15 @@ async fn session(db: &MySqlPool, search: &Search, extractor: &mut Extractor) -> 
         } else {
             false
         };
-        let embedded = search.hybrid && embed_pending(&mut conn, search).await?;
         let keywords_embedded =
             keyword_embedder_ready && keywords::embed_pending(&mut conn, search).await?;
-        let keywords_changed = keywords::publish(&mut conn, search, legacy_embedder).await?;
+        let keywords_changed = if keyword_embedder_ready {
+            keywords::publish(&mut conn, search, &legacy_embedders).await?
+        } else {
+            false
+        };
         let products_changed = publish(&mut conn, search).await?;
+        let embedded = search.hybrid && embed_pending(&mut conn, search).await?;
         // Limit Meilisearch preparation to one page per worker pass, so catalog
         // extraction and canonical inference continue while it scans the index.
         let preparing_keywords =
@@ -126,7 +129,7 @@ async fn session(db: &MySqlPool, search: &Search, extractor: &mut Extractor) -> 
                 Ok(ready) => {
                     keyword_embedder_ready = ready;
                     if ready {
-                        legacy_embedder = false;
+                        legacy_embedders.clear();
                     }
                 }
                 Err(error) => {
@@ -688,19 +691,35 @@ async fn embed_pending(conn: &mut MySqlConnection, search: &Search) -> anyhow::R
     let Some(vectors) = search.embedder.background_batch(texts).await? else {
         return Ok(false);
     };
-    let mut compressor = embeddings::storage::compressor()?;
+    let mut points = Vec::with_capacity(records.len());
+    let mut updates = Vec::with_capacity(records.len());
     for ((key, text), vector) in records.into_iter().zip(vectors) {
-        let compressed = embeddings::storage::encode(&mut compressor, &vector)
-            .with_context(|| format!("encoding the embedding for canonical product {key}"))?;
+        let current: Option<String> = sqlx::query_scalar(
+            "SELECT SHA2(passage,256) FROM search_canonical_embedding_text WHERE id=?",
+        )
+        .bind(&key)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let current_hash: String = sqlx::query_scalar("SELECT SHA2(?,256)")
+            .bind(&text)
+            .fetch_one(&mut *conn)
+            .await?;
+        if current.as_deref() != Some(current_hash.as_str()) {
+            continue;
+        }
+        points.push(qdrant_index::vector(canonical_point_id(&key), vector)?);
+        updates.push((key, text));
+    }
+    qdrant_index::update_vectors(&search.qdrant, &search.canonical, points).await?;
+    for (key, text) in updates {
         sqlx::query(
             "UPDATE search_canonical_products c JOIN search_canonical_embedding_text t ON t.id=c.id
-             SET c.embedding_zstd=?,c.embedding=NULL,c.embedded=TRUE,c.embedding_model=?,c.embedding_fingerprint=SHA2(?,256),c.dirty=TRUE
+             SET c.embedding_zstd=NULL,c.embedding=NULL,c.embedded=TRUE,c.embedding_model=?,c.embedding_fingerprint=SHA2(?,256)
              WHERE c.id=? AND SHA2(t.passage,256)=SHA2(?,256)",
         )
-        .bind(compressed)
         .bind(embeddings::MODEL)
         .bind(&text)
-        .bind(key)
+        .bind(&key)
         .bind(&text)
         .execute(&mut *conn)
         .await?;
@@ -715,25 +734,19 @@ struct Document {
     brand: String,
     category: String,
     active: bool,
-    embedding: Option<sqlx::types::Json<Vec<f32>>>,
-    embedding_zstd: Option<Vec<u8>>,
     options: Option<sqlx::types::Json<Vec<String>>>,
 }
 
 async fn publish(conn: &mut MySqlConnection, search: &Search) -> anyhow::Result<bool> {
     let rows: Vec<Document> = sqlx::query_as(
         "SELECT c.id,k.phrase,c.brand,c.category,
-           CASE WHEN t.id IS NOT NULL THEN c.embedding END AS embedding,
-           CASE WHEN t.id IS NOT NULL THEN c.embedding_zstd END AS embedding_zstd,
            EXISTS(SELECT 1 FROM search_catalog_sources s WHERE s.canonical_id=c.id AND s.variant_id=0) active,
            (SELECT JSON_ARRAYAGG(DISTINCT opt.phrase ORDER BY opt.phrase LIMIT 48)
             FROM search_catalog_sources s JOIN search_keyword_terms opt ON opt.id=s.keyword_id
             WHERE s.canonical_id=c.id AND s.variant_id>0) options
          FROM search_canonical_products c JOIN search_keyword_terms k ON k.id=c.keyword_id
-         LEFT JOIN search_canonical_embedding_text t ON t.id=c.id AND c.embedding_fingerprint=SHA2(t.passage,256)
-           AND c.embedding_model=?
          WHERE c.dirty=TRUE ORDER BY c.id LIMIT 128",
-    ).bind(embeddings::MODEL).fetch_all(&mut *conn).await?;
+    ).fetch_all(&mut *conn).await?;
     if rows.is_empty() {
         return Ok(false);
     }
@@ -741,7 +754,6 @@ async fn publish(conn: &mut MySqlConnection, search: &Search) -> anyhow::Result<
     let mut documents = Vec::new();
     let mut deleted = Vec::new();
     let mut published = Vec::new();
-    let mut decoder = zstd::bulk::Decompressor::new()?;
     for row in &rows {
         let id = canonical_point_id(&row.id);
         if row.active {
@@ -762,18 +774,12 @@ async fn publish(conn: &mut MySqlConnection, search: &Search) -> anyhow::Result<
                 "id":row.id,"name":row.phrase,"brand":row.brand,"category":row.category,
                 "options":options,(qdrant_index::TEXT):searchable,
             });
-            let embedding = embeddings::storage::restore(
-                &mut decoder,
-                row.embedding_zstd.as_deref(),
-                row.embedding.as_ref(),
-            )
-            .with_context(|| format!("restoring the embedding for canonical product {}", row.id))?;
-            documents.push(qdrant_index::point(id, payload, embedding)?);
+            documents.push(qdrant_index::point(id, payload)?);
         } else {
             deleted.push(&row.id);
         }
     }
-    qdrant_index::publish(
+    qdrant_index::publish_payloads(
         &search.qdrant,
         &search.canonical,
         documents,

@@ -6,24 +6,24 @@ For recent changes and version history, see the [changelog](CHANGELOG.md).
 
 ## Technology stack
 
-| Technology | Reason / Description |
-| --- | --- |
-| **Rust and Axum** | Rust provides memory safety without a garbage collector. Axum handles HTTP requests for the storefront and workspaces, while asynchronous I/O lets the backend serve other requests while waiting on MariaDB or a search service. The same backend runs search indexing workers and expires unpaid checkouts. |
-| **Svelte 5.60.2** | Builds the storefront, merchant workspace, and admin workspace. Svelte compiles components into targeted DOM updates, so interactions such as typing in search or changing a cart quantity update the affected UI. Vite provides the development server and production build, and Bun installs frontend dependencies and runs scripts. |
-| **MariaDB** | Stores the authoritative catalog, stock, accounts, and orders. Transactions keep related checkout and stock changes consistent. Catalog changes record indexing work in the same transaction, so workers can retry updates to the search indexes after a failure. |
-| **Qdrant** | Searches shops and products after a shopper submits a query and ranks related listings for recommendations. With semantic search enabled, vector similarity can surface products even when their wording differs. MariaDB verifies live listing availability and pricing for recommendations. |
-| **Meilisearch 1.60.0** | Suggests keywords, aliases, and shop names as shoppers type. Prefix matching can complete partial words, and typo tolerance keeps suggestions useful when shoppers mistype. Ranking rules prioritize signals such as matched words, typos, and exactness. |
-| **Moka** | Caches recommendation IDs and category shortcuts in each backend process. Cache hits let repeat requests reuse those values without another service call for the cached data. Entries expire after 60 seconds, and each process has an 8 MiB serialized-entry budget. |
+| Technology             | Reason / Description                                                                                                                                                                                                                                                                                                                   |
+| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Rust and Axum**      | Rust provides memory safety without a garbage collector. Axum handles HTTP requests for the storefront and workspaces, while asynchronous I/O lets the backend serve other requests while waiting on MariaDB or a search service. The same backend runs search indexing workers and expires unpaid checkouts.                          |
+| **Svelte 5.60.2**      | Builds the storefront, merchant workspace, and admin workspace. Svelte compiles components into targeted DOM updates, so interactions such as typing in search or changing a cart quantity update the affected UI. Vite provides the development server and production build, and Bun installs frontend dependencies and runs scripts. |
+| **MariaDB**            | Stores the authoritative catalog, stock, accounts, and orders. Transactions keep related checkout and stock changes consistent. Catalog changes record indexing work in the same transaction, so workers can retry updates to the search indexes after a failure.                                                                      |
+| **Qdrant**             | Searches shops and products after a shopper submits a query and ranks related listings for recommendations. With semantic search enabled, vector similarity can surface products even when their wording differs. MariaDB verifies live listing availability and pricing for recommendations.                                          |
+| **Meilisearch 1.60.2** | Suggests keywords, aliases, and shop names as shoppers type. Prefix matching can complete partial words, and typo tolerance keeps suggestions useful when shoppers mistype. Ranking rules prioritize signals such as matched words, typos, and exactness.                                                                              |
+| **Moka**               | Caches recommendation IDs and category shortcuts in each backend process. Cache hits let repeat requests reuse those values without another service call for the cached data. Entries expire after 60 seconds, and each process has an 8 MiB serialized-entry budget.                                                                  |
 
 [Qdrant recommendation queries](https://qdrant.tech/documentation/search/explore/#recommendation-api) · [Meilisearch bucket-sort ranking](https://www.meilisearch.com/blog/bucket-sort-guide)
 
 ## What the marketplace does
 
-| Workspace | Main features |
-| --- | --- |
-| **Storefront** | Browse and search listings, get keyword and shop suggestions, discover products in Explore, add products to a cart, and check out as a guest or signed-in customer. Customers can follow their orders, submit reviews, and request returns. |
-| **Merchant** | Manage listings, variants, stock, fulfillment, employee access, and sales dashboards. Merchants enter shipping and tracking details manually and can reply to reviews. |
-| **Admin** | Manage users, shops, couriers, and category shortcuts. Approve taxonomy and listings, moderate reviews, and confirm manual payments. |
+| Workspace           | Main features                                                                                                                                                                                                                                  |
+| ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Storefront**      | Browse and search listings, get keyword and shop suggestions, discover products in Explore, add products to a cart, and check out as a guest or signed-in customer. Customers can follow their orders, submit reviews, and request returns.    |
+| **Merchant**        | Manage listings, variants, stock, fulfillment, employee access, and sales dashboards. Merchants enter shipping and tracking details manually and can reply to reviews.                                                                         |
+| **Admin**           | Manage users, shops, couriers, and category shortcuts. Approve taxonomy and listings, moderate reviews, and confirm manual payments.                                                                                                           |
 | **Recommendations** | Rank listings using recent views, cart activity, orders, and items bought together. Explore blends personalized results with trending and newer products. MariaDB checks live availability and pricing before the API returns recommendations. |
 
 Manual checkout reserves stock for 24 hours by default. The backend cancels expired unpaid checkouts and releases their stock. Shipping is calculated per shop, and the tax rate is configurable. Payment gateway integration and live courier tracking are future work.
@@ -38,25 +38,25 @@ flowchart TB
     API -->|Submitted search and recommendations| Qdrant[("Qdrant")]
     API -.->|Query embedding when enabled| Models
     DB -->|Durable outbox| Worker["Background workers"]
-    Models["GLiNER 2.5 INT8 and EmbeddingGemma 2 (in-process)"] -->|Extracted text and embeddings| Worker
+    Models["GLiNER 2.5 INT8 and Granite Embedding 97M R2 (in-process)"] -->|Extracted text and embeddings| Worker
     Worker -->|Keyword phrases, aliases, and shop names| Meili
     Worker -->|Listing, shop, and canonical projections| Qdrant
 ```
 
 ![Rust](assets/system-flow/rust.svg) ![Axum](assets/system-flow/axum.svg) ![MariaDB](assets/system-flow/mariadb.svg) ![Meilisearch](assets/system-flow/meilisearch.svg) ![Qdrant](assets/system-flow/qdrant.svg)
 
-- **While typing**, Meilisearch suggests short keyword phrases, aliases, and shop names. Prefix and typo-tolerant matches come first. With semantic search enabled, a multiword query can fall back to EmbeddingGemma 2 similarity when lexical keyword matching finds nothing.
+- **While typing**, Meilisearch suggests short keyword phrases, aliases, and shop names. Prefix and typo-tolerant matches come first. With semantic search enabled, a multiword query can fall back to Granite Embedding 97M R2 similarity when lexical keyword matching finds nothing.
 - **On Enter**, Qdrant searches shops and tries canonical product groups first for products. A canonical group represents a product that may be sold by several merchants. MariaDB checks which listings in the group are visible and whether their variants match the query. When that path yields no eligible product results, the backend searches the Qdrant listing index directly.
 - **When the catalog changes**, MariaDB queues work in the same transaction as the change. Background workers refresh the secondary indexes and acknowledge outbox work after the destination confirms the write. Indexes can be rebuilt from the catalog and stored embeddings. [Search routing and outbox worker](../backend/src/search.rs)
 
 ## Models and GPU setup
 
-| Task | Model | How it is used |
-| --- | --- | --- |
-| Vector embeddings | [EmbeddingGemma 2](https://huggingface.co/google/embeddinggemma-2) | Uses the text-only Q4_K_M model. Matryoshka Representation Learning (MRL) lets the backend keep the first 512 of 768 dimensions and normalize the result for recommendations, canonical search, and keyword fallback. |
+| Task                           | Model                                                                            | How it is used                                                                                                                                                                                                                                                                                                                                                                                                            |
+| ------------------------------ | -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Vector embeddings              | [Granite Embedding 97M Multilingual R2](https://huggingface.co/ibm-granite/granite-embedding-97m-multilingual-r2) | Uses the Q8_0 GGUF (ModernBERT, 12 layers, CLS pooling) with 384-dimensional L2-normalized vectors for recommendations, canonical search, and keyword fallback. It runs through llama.cpp with all layers on Vulkan.                                                                                                                                    |
 | Named entity recognition (NER) | [Fastino GLiNER 2.5 multi-v1](https://huggingface.co/fastino/gliner2.5-multi-v1) | Helps extract product names and attributes from catalog text and submitted queries. The backend validates the extracted text and groups listings by the normalized product name, brand, and category. The Windows local path uses a pinned [INT8 OpenVINO encoder](https://huggingface.co/alanfzc/gliner2.5-multi-v1-int8-ov) and the [DanKau ONNX boundary head](https://huggingface.co/DanKau/gliner2.5-multi-v1-onnx). |
 
-In the Windows x64 local setup, one `cargo run --release --locked` starts Axum and its background workers. Both models run inside the Axum process. EmbeddingGemma 2 uses the pinned llama.cpp DLLs and defaults to Vulkan. GLiNER uses OpenVINO on Intel Arc for its INT8 encoder and ONNX Runtime on the CPU for the boundary head. [Embedding runtime](../backend/src/embeddings.rs) · [GLiNER runtime](../backend/src/search/gliner.rs)
+In the Windows x64 local setup, one `cargo run --release --locked` starts Axum and its background workers. Both models run inside the Axum process. Granite uses the pinned llama.cpp DLLs with full Vulkan offload. GLiNER uses OpenVINO on Intel Arc for its INT8 encoder and ONNX Runtime on the CPU for the boundary head. [Embedding runtime](../backend/src/embeddings.rs) · [GLiNER runtime](../backend/src/search/gliner.rs)
 
 ### Set up both models on Windows
 
@@ -67,21 +67,21 @@ Extract the pinned Prism build `prism-b12232-f702476` for Windows x64 and Vulkan
 .\setup-embeddings.ps1 -LlamaDir 'C:/llama-prism-b12232-f702476-bin-win-vulkan-x64'
 ```
 
-Set `GEMMA_LLAMA_DIR` in `backend/.env` to that same directory. Keep `EMBEDDINGS_DEVICE=vulkan` for GPU inference and set `SEARCH_GLINER_MODE=local` to select the in-process extractor. Enable `SEMANTIC_SEARCH_ENABLED=true` for semantic search and `RECOMMENDATIONS_ENABLED=true` for personalized recommendations. Run the backend from the same directory.
+Set `GRANITE_LLAMA_DIR` in `backend/.env` to that same directory. Keep `EMBEDDINGS_DEVICE=vulkan` for GPU inference and set `SEARCH_GLINER_MODE=local` to select the in-process extractor. Enable `SEMANTIC_SEARCH_ENABLED=true` for semantic search and `RECOMMENDATIONS_ENABLED=true` for personalized recommendations. Run the backend from the same directory.
 
 ```powershell
 cargo run --release --locked
 ```
 
-The embedding worker loads Gemma during startup when either feature is enabled and logs `local text embedder ready`. GLiNER loads on its first extraction job and logs `INT8 GLiNER encoder and CPU boundary ready`.
+The embedding worker loads Granite during startup when either feature is enabled and logs `local text embedder ready`. GLiNER loads on its first extraction job and logs `INT8 GLiNER encoder and CPU boundary ready`.
 
 ### Upgrade an existing E5 catalog
 
-Change `EMBEDDINGS_DEVICE=directml` to `EMBEDDINGS_DEVICE=vulkan` in an existing Windows configuration and start the backend normally. Startup applies MariaDB migrations `0023` and `0024`. On large catalogs, the new queue index can take time to build before Axum starts listening. [Embedding migration](../backend/migrations/0023_embeddinggemma2.sql) · [Queue index](../backend/migrations/0024_embedding_queue_model_index.sql)
+Start the backend with `EMBEDDINGS_DEVICE=vulkan`. To move an existing catalog to Granite, run `cargo run --release --locked -- --migrate-granite` from `backend/`. It requeues listing, canonical, and keyword rows for the `granite_embedding_97m_r2_384_v1` model and removes the previous Qdrant vector names. The running backend worker then fills the Granite vectors in the background at roughly 200+ products per second, and a later `--backfill-embeddings` pass can republish compressed listing vectors from MariaDB.
 
-The workers generate Gemma embeddings for new listings and queue active E5 listings in batches after processing the listing jobs that are already due. With semantic search enabled, the workers also migrate canonical product and keyword embeddings. MariaDB stores the new vectors with Zstandard compression.
+The workers generate Gemma embeddings for new listings and queue active E5 listings in batches after processing the listing jobs that are already due. With semantic search enabled, the workers also migrate canonical product and keyword embeddings. Listing and canonical vectors are written to Qdrant; MariaDB retains temporary Zstandard-compressed listing and canonical vectors until the migration backfill completes, while keyword embeddings remain in MariaDB for Meilisearch.
 
-Qdrant uses the named vector `embeddinggemma2_512_v1` for Gemma queries. Meilisearch continues to serve lexical autocomplete while its Gemma embedder is prepared. GLiNER keeps the existing extraction fingerprints and handles new and pending jobs as they reach the worker.
+Qdrant uses the named vector `granite_embedding_97m_r2_384_v1` for Granite queries. The listing worker promotes rows from previous models when the live queue is drained, and the canonical and keyword workers re-embed rows whose model tag differs. Meilisearch continues to serve lexical autocomplete while its Granite embedder is prepared. GLiNER keeps the existing extraction fingerprints and handles new and pending jobs as they reach the worker.
 
 ### Use a separate extraction worker
 
@@ -99,29 +99,29 @@ Set `SEARCH_GLINER_MODE=http` and `SEARCH_GLINER_URL=http://127.0.0.1:11439` bef
 
 Copy the [example environment file](../backend/.env.example) to `backend/.env` for local development.
 
-| Variable | Default or example | Purpose |
-| --- | --- | --- |
-| `DATABASE_URL` | `mysql://root:YOUR_PASSWORD@127.0.0.1:3306/tosca_market` | Required MariaDB URL. Remote connections require `ssl-mode=VERIFY_IDENTITY` and a trusted server certificate. |
-| `DATABASE_POOL_MAX_CONNECTIONS` | `100` | Maximum MariaDB pool size per backend process. |
-| `BIND`, `APP_URL` | `127.0.0.1:8080`, `http://localhost:5173` | Backend listen address and exact browser origin, including the port. Use HTTPS for non-loopback origins. |
-| `JWT_SECRET` | Required | Use a randomly generated secret of at least 32 bytes for browser sessions. |
-| `QDRANT_GRPC_URL`, `QDRANT_API_KEY` | `http://127.0.0.1:6334`, optional | Qdrant endpoint and key when authentication is enabled. |
-| `MEILI_URL`, `MEILI_KEY` | `http://127.0.0.1:7700`, optional | Meilisearch endpoint and key when authentication is enabled. The backend key needs search, index creation, settings, document writes and deletes, and task reads. |
-| `SEARCH_NAMESPACE` | `tosca_market` | Prefix for search indexes and collections. Use a distinct namespace per catalog and the same one for replicas of that catalog. |
-| `RECOMMENDATIONS_ENABLED` | `false` | Enables personalized recommendations and initializes EmbeddingGemma 2 for listing embeddings. |
-| `SEMANTIC_SEARCH_ENABLED` | `false` | Enables semantic fallback and background EmbeddingGemma 2 work for canonical products and autocomplete phrases. |
-| `EMBEDDINGS_DEVICE` | `vulkan` | EmbeddingGemma execution device. Also accepts `cpu`. |
-| `GEMMA_LLAMA_DIR`, `GEMMA_MODEL_PATH` | optional, `backend/embedding-assets/gemma-q4.gguf` | Pinned Prism Vulkan DLL directory and optional text-only Q4_K_M model path. |
-| `SEARCH_GLINER_MODE` | `local` on Windows x64, `http` elsewhere | Selects the in-process OpenVINO extractor or the separate HTTP worker. |
-| `GLINER_ASSET_DIR` | `backend/gliner-assets` | Optional asset directory for the local GLiNER model and runtime. |
-| `SEARCH_GLINER_URL`, `SEARCH_GLINER_FALLBACK_URL` | `http://127.0.0.1:11439`, optional | Primary and optional fallback endpoints for HTTP extraction. |
-| `SWAGGER_ENABLED` | `false` | Enables Swagger UI and its OpenAPI JSON endpoint. |
-| `ADMIN_EMAIL`, `ADMIN_PASSWORD` | optional | Set both to seed an administrator. |
-| `SMTP_URL`, `SMTP_FROM` | optional | SMTP server and sender for account recovery emails. |
-| `TAX_BASIS_POINTS` | `0` | Checkout tax rate in basis points. For example, `1100` is 11%. |
-| `PAYMENT_HOLD_HOURS` | `24` | Hours before unpaid checkout stock is released, from 1 to 720. |
-| `MANUAL_PAYMENT_INSTRUCTIONS` | optional | Text shown to buyers who need to complete manual payment. |
-| `DEMO_CATALOG`, `ALLOW_TEST_ACCOUNTS` | Both `false` | Seeds a sample catalog at startup or enables fixture sign-in on a local test database. |
+| Variable                                          | Default or example                                       | Purpose                                                                                                                                                           |
+| ------------------------------------------------- | -------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `DATABASE_URL`                                    | `mysql://root:YOUR_PASSWORD@127.0.0.1:3306/tosca_market` | Required MariaDB URL. Remote connections require `ssl-mode=VERIFY_IDENTITY` and a trusted server certificate.                                                     |
+| `DATABASE_POOL_MAX_CONNECTIONS`                   | `100`                                                    | Maximum MariaDB pool size per backend process.                                                                                                                    |
+| `BIND`, `APP_URL`                                 | `127.0.0.1:8080`, `http://localhost:5173`                | Backend listen address and exact browser origin, including the port. Use HTTPS for non-loopback origins.                                                          |
+| `JWT_SECRET`                                      | Required                                                 | Use a randomly generated secret of at least 32 bytes for browser sessions.                                                                                        |
+| `QDRANT_GRPC_URL`, `QDRANT_API_KEY`               | `http://127.0.0.1:6334`, optional                        | Qdrant endpoint and key when authentication is enabled.                                                                                                           |
+| `MEILI_URL`, `MEILI_KEY`                          | `http://127.0.0.1:7700`, optional                        | Meilisearch endpoint and key when authentication is enabled. The backend key needs search, index creation, settings, document writes and deletes, and task reads. |
+| `SEARCH_NAMESPACE`                                | `tosca_market`                                           | Prefix for search indexes and collections. Use a distinct namespace per catalog and the same one for replicas of that catalog.                                    |
+| `RECOMMENDATIONS_ENABLED`                         | `false`                                                  | Enables personalized recommendations and initializes Granite Embedding 97M R2 for listing embeddings.                                                                     |
+| `SEMANTIC_SEARCH_ENABLED`                         | `false`                                                  | Enables semantic fallback and background Granite Embedding 97M R2 work for canonical products and autocomplete phrases.                                                   |
+| `EMBEDDINGS_DEVICE`                               | `vulkan`                                                 | Granite execution device. Also accepts `cpu`.                                                                                                              |
+| `GRANITE_LLAMA_DIR`, `GRANITE_MODEL_PATH`         | optional, `backend/embedding-assets/granite-q8.gguf`    | Pinned Prism Vulkan DLL directory and optional Granite Q8_0 model path.                                                                                           |
+| `SEARCH_GLINER_MODE`                              | `local` on Windows x64, `http` elsewhere                 | Selects the in-process OpenVINO extractor or the separate HTTP worker.                                                                                            |
+| `GLINER_ASSET_DIR`                                | `backend/gliner-assets`                                  | Optional asset directory for the local GLiNER model and runtime.                                                                                                  |
+| `SEARCH_GLINER_URL`, `SEARCH_GLINER_FALLBACK_URL` | `http://127.0.0.1:11439`, optional                       | Primary and optional fallback endpoints for HTTP extraction.                                                                                                      |
+| `SWAGGER_ENABLED`                                 | `false`                                                  | Enables Swagger UI and its OpenAPI JSON endpoint.                                                                                                                 |
+| `ADMIN_EMAIL`, `ADMIN_PASSWORD`                   | optional                                                 | Set both to seed an administrator.                                                                                                                                |
+| `SMTP_URL`, `SMTP_FROM`                           | optional                                                 | SMTP server and sender for account recovery emails.                                                                                                               |
+| `TAX_BASIS_POINTS`                                | `0`                                                      | Checkout tax rate in basis points. For example, `1100` is 11%.                                                                                                    |
+| `PAYMENT_HOLD_HOURS`                              | `24`                                                     | Hours before unpaid checkout stock is released, from 1 to 720.                                                                                                    |
+| `MANUAL_PAYMENT_INSTRUCTIONS`                     | optional                                                 | Text shown to buyers who need to complete manual payment.                                                                                                         |
+| `DEMO_CATALOG`, `ALLOW_TEST_ACCOUNTS`             | Both `false`                                             | Seeds a sample catalog at startup or enables fixture sign-in on a local test database.                                                                            |
 
 ## Qdrant configuration
 
@@ -143,14 +143,17 @@ storage:
 
 Run this from a directory where Qdrant can persist its data. [Qdrant dashboard](http://127.0.0.1:6333/dashboard), [Qdrant configuration reference](https://qdrant.tech/documentation/ops-configuration/configuration/)
 
-The backend creates the listing and canonical collections or adds the named vector `embeddinggemma2_512_v1` to the existing collections.
+The backend creates the listing and canonical collections or adds the named vector `granite_embedding_97m_r2_384_v1` to the existing collections.
 
-| Setting | Value | Why it matters |
-| --- | --- | --- |
-| Vector size and distance | 512 dimensions, cosine | Matches the EmbeddingGemma MRL output and its similarity metric. |
-| Datatype | `turbo8` | Stores vectors in an 8-bit representation, about one-quarter of float32 vector storage. |
-| Vector and HNSW memory tiers | `cold` | Disk-backed storage allows the working set to warm as queries read it. |
-| HNSW inline storage | `false` | Keeps vectors in their separate vector storage. |
+| Setting                      | Value                               | Why it matters                                                                                           |
+| ---------------------------- | ----------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| Vector size and distance     | 384 dimensions, cosine              | Matches the Granite Embedding 97M R2 output and its similarity metric.                                   |
+| Datatype                     | `turbo8`                            | Stores original vectors in an 8-bit representation on disk, about one-quarter of float32 vector storage. |
+| Vector and HNSW memory tiers | `cold`                              | Disk-backed storage allows the working set to warm as queries read it.                                   |
+| HNSW inline storage          | `true`                              | Keeps vector payloads with the HNSW graph for disk-backed rescoring.                                     |
+| Rescoring                    | `by_shard` with `oversampling: 3.0` | Reranks quantized candidates against the original vectors.                                               |
+| Quantization                 | TurboQuant `bits1`, memory `cold`   | Uses a compact 1-bit quantized representation for candidate selection.                                   |
+| HNSW indexing                | algorithm `auto`, effort `medium`   | Enables PiPNN for large fresh segments with balanced build effort.                                       |
 
 The backend applies the memory settings to its existing collections and checks that they already use the required datatype. The server YAML sets the listener and storage path. The backend source owns the collection schema. Payload indexes also contribute to RAM, and rebuilding segments can temporarily raise memory use. Inspect the dashboard’s **Memory** tab after optimization finishes when comparing steady-state usage. [Collection setup](../backend/src/search/qdrant_index.rs), [Turbo8](https://qdrant.tech/documentation/manage-data/vectors/#turbo8), [Memory tiers](https://qdrant.tech/documentation/ops-configuration/memory-tiers/), [Monitoring memory](https://qdrant.tech/documentation/ops-monitoring/memory-usage/)
 
@@ -166,12 +169,12 @@ cargo run --release --locked -- --seed-test
 
 The fixture includes 24 shops, 768 products, 2,304 variants, 240 buyers, 48 shop employees, and 10,000 checkouts. Reruns reuse the same fixture batches and queue a search refresh. Enable `ALLOW_TEST_ACCOUNTS=true` only in an isolated local test backend to let fixture users sign in with `ToscaTest2026!`.
 
-| Workspace | Sign-in path | Example fixture account |
-| --- | --- | --- |
-| Customer | `/login` | `buyer001@seed.tosca.invalid` |
-| Merchant owner | `/merchant/login` | `owner01@seed.tosca.invalid` |
+| Workspace         | Sign-in path      | Example fixture account        |
+| ----------------- | ----------------- | ------------------------------ |
+| Customer          | `/login`          | `buyer001@seed.tosca.invalid`  |
+| Merchant owner    | `/merchant/login` | `owner01@seed.tosca.invalid`   |
 | Merchant employee | `/merchant/login` | `staff01-1@seed.tosca.invalid` |
-| Admin | `/admin/login` | `admin@seed.tosca.invalid` |
+| Admin             | `/admin/login`    | `admin@seed.tosca.invalid`     |
 
 ### API documentation and built frontend
 

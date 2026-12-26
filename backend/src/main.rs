@@ -1,5 +1,6 @@
 mod amazon_import;
 mod auth;
+mod backfill;
 mod catalog;
 mod category_shortcuts;
 mod commerce;
@@ -307,6 +308,9 @@ async fn main() -> anyhow::Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     let mut prepare_search = false;
     let mut compress_embeddings = None;
+    let mut backfill_qdrant = false;
+    let mut migrate_embeddings = false;
+    let mut backfill_embeddings = false;
     let (seed_test, amazon_import) = match args.as_slice() {
         [] => (false, None),
         [flag] if flag == "--seed-test" => (true, None),
@@ -322,11 +326,23 @@ async fn main() -> anyhow::Result<()> {
             compress_embeddings = Some(embeddings::storage::Table::Canonical);
             (false, None)
         }
+        [flag] if flag == "--backfill-qdrant" => {
+            backfill_qdrant = true;
+            (false, None)
+        }
+        [flag] if flag == "--migrate-granite" => {
+            migrate_embeddings = true;
+            (false, None)
+        }
+        [flag] if flag == "--backfill-embeddings" => {
+            backfill_embeddings = true;
+            (false, None)
+        }
         [flag, rest @ ..] if flag == "--import-amazon" => {
             (false, Some(amazon_import::Options::parse(rest)?))
         }
         _ => anyhow::bail!(
-            "Usage: tosca-market [--seed-test | --prepare-search | --compress-product-embeddings | --compress-canonical-embeddings | --import-amazon [--limit TOTAL]]"
+            "Usage: tosca-market [--seed-test | --prepare-search | --backfill-qdrant | --migrate-granite | --backfill-embeddings | --compress-product-embeddings | --compress-canonical-embeddings | --import-amazon [--limit TOTAL]]"
         ),
     };
     let swagger_enabled = setting("SWAGGER_ENABLED", "false")
@@ -366,6 +382,18 @@ async fn main() -> anyhow::Result<()> {
     sqlx::migrate!().run(&db).await?;
     if let Some(table) = compress_embeddings {
         return embeddings::storage::compress_existing(&db, table).await;
+    }
+    if backfill_qdrant {
+        let search = search::Search::new(false, embeddings::Embedder::new(false))?;
+        return backfill::run(&db, &search.qdrant, &search.products, &search.canonical).await;
+    }
+    if migrate_embeddings {
+        let search = search::Search::new(false, embeddings::Embedder::new(false))?;
+        return backfill::migrate_embeddings(&db, &search.qdrant, &search.products).await;
+    }
+    if backfill_embeddings {
+        let search = search::Search::new(false, embeddings::Embedder::new(false))?;
+        return backfill::backfill_embeddings(&db, &search.qdrant, &search.products).await;
     }
     if let Some(options) = amazon_import {
         let search = search::Search::new(false, embeddings::Embedder::new(false))?;
@@ -419,6 +447,8 @@ async fn main() -> anyhow::Result<()> {
     if embedder.enabled() {
         tokio::spawn(embeddings::worker(
             app.db.clone(),
+            app.search.qdrant.as_ref().clone(),
+            app.search.products.clone(),
             embedder,
             app.recommendations.enabled(),
             embedding_device,

@@ -34,16 +34,12 @@ const LISTINGS: IndexDefinition = IndexDefinition {
             'category',c.name,'brand',b.name,
             'lowest_price',(SELECT MIN(v.price) FROM variants v WHERE v.product_id=p.id AND v.enabled),
             'stock_price',(SELECT MIN(v.price) FROM variants v WHERE v.product_id=p.id AND v.enabled AND v.stock>0)
-        ) END AS document,
-        e.embedding,e.embedding_zstd
+        ) END AS document
         FROM search_sync_jobs j
         LEFT JOIN products p ON p.id=j.entity_id
         LEFT JOIN shops s ON s.id=p.shop_id
         LEFT JOIN taxonomy c ON c.id=p.category_id
         LEFT JOIN taxonomy b ON b.id=p.brand_id
-        LEFT JOIN product_embeddings e ON e.product_id=p.id AND e.model=?
-            AND e.fingerprint=SHA2(CONCAT('passage: ',p.name,' | ',COALESCE(b.name,''),' | ',
-                COALESCE(c.name,''),' | ',p.description),256)
         WHERE j.entity_type='product' ORDER BY j.updated_at,j.entity_id LIMIT ?",
 };
 
@@ -53,8 +49,7 @@ const SHOPS: IndexDefinition = IndexDefinition {
         SELECT 'shop',id FROM shops WHERE TRUE
         ON DUPLICATE KEY UPDATE revision=revision+1,updated_at=CURRENT_TIMESTAMP(6)",
     select_jobs: "SELECT j.entity_id,j.revision,
-        CASE WHEN NOT s.suspended THEN JSON_OBJECT('id',s.id,'name',s.name) END AS document,
-        NULL AS embedding,NULL AS embedding_zstd
+        CASE WHEN NOT s.suspended THEN JSON_OBJECT('id',s.id,'name',s.name) END AS document
         FROM search_sync_jobs j LEFT JOIN shops s ON s.id=j.entity_id
         WHERE j.entity_type='shop' ORDER BY j.updated_at,j.entity_id LIMIT ?",
 };
@@ -65,7 +60,7 @@ pub struct Search {
     pub(crate) products: String,
     shops: String,
     shop_suggestions: String,
-    canonical: String,
+    pub(crate) canonical: String,
     keywords: String,
     meili: meili::Meili,
     cache: Cache<String, Arc<[u8]>>,
@@ -392,22 +387,6 @@ struct Job {
     entity_id: i64,
     revision: u64,
     document: Option<String>,
-    embedding: Option<sqlx::types::Json<Vec<f32>>>,
-    embedding_zstd: Option<Vec<u8>>,
-}
-
-impl Job {
-    fn embedding(
-        &self,
-        decoder: &mut zstd::bulk::Decompressor<'_>,
-    ) -> anyhow::Result<Option<Vec<f32>>> {
-        embeddings::storage::restore(
-            decoder,
-            self.embedding_zstd.as_deref(),
-            self.embedding.as_ref(),
-        )
-        .with_context(|| format!("restoring the embedding for listing {}", self.entity_id))
-    }
 }
 
 async fn try_lock(conn: &mut MySqlConnection) -> anyhow::Result<bool> {
@@ -481,13 +460,10 @@ async fn publish_batch(
     definition: &IndexDefinition,
 ) -> anyhow::Result<usize> {
     let product = definition.kind == "product";
-    let query = sqlx::query_as(definition.select_jobs);
-    let query = if product {
-        query.bind(embeddings::MODEL)
-    } else {
-        query
-    };
-    let jobs: Vec<Job> = query.bind(BATCH_SIZE).fetch_all(&mut *conn).await?;
+    let jobs: Vec<Job> = sqlx::query_as(definition.select_jobs)
+        .bind(BATCH_SIZE)
+        .fetch_all(&mut *conn)
+        .await?;
     if jobs.is_empty() {
         return Ok(0);
     }
@@ -496,7 +472,6 @@ async fn publish_batch(
     let mut active = Vec::new();
     let mut shop_documents = Vec::new();
     let mut removed_shops = Vec::new();
-    let mut decoder = zstd::bulk::Decompressor::new()?;
     for job in &jobs {
         let id = u64::try_from(job.entity_id)?;
         if let Some(document) = &job.document {
@@ -512,11 +487,7 @@ async fn publish_batch(
             } else {
                 shop_documents.push(document.clone());
             }
-            points.push(qdrant_index::point(
-                id.into(),
-                document,
-                job.embedding(&mut decoder)?,
-            )?);
+            points.push(qdrant_index::point(id.into(), document)?);
         } else {
             removed.push(id.into());
             if !product {
@@ -536,7 +507,7 @@ async fn publish_batch(
              ON DUPLICATE KEY UPDATE revision=revision+1,updated_at=CURRENT_TIMESTAMP(6)",
         ).bind(json!(ids).to_string()).execute(&mut *conn).await?;
     }
-    qdrant_index::publish(&search.qdrant, collection, points, removed).await?;
+    qdrant_index::publish_payloads(&search.qdrant, collection, points, removed).await?;
     if !product {
         search
             .meili

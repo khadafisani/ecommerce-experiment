@@ -29,8 +29,12 @@ csv = "1.4"
 anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = "0.3"
-utoipa-swagger-ui = { version = "10", default-features = false, features = ["axum", "vendored", "minified"] }
-qdrant-client = { version = "1.20", default-features = false, features = [
+utoipa-swagger-ui = { version = "10", default-features = false, features = [
+    "axum",
+    "vendored",
+    "minified",
+] }
+qdrant-client = { version = "1.21", default-features = false, features = [
     "serde",
 ] }
 moka = { version = "=0.12.16", features = ["future"] }
@@ -53,13 +57,24 @@ tower-http = { version = "0.7.1", features = [
 zstd = { version = "0.14", default-features = false }
 
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
-ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "api-31", "download-binaries", "copy-dylibs", "tls-native"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = [
+    "std",
+    "api-31",
+    "download-binaries",
+    "copy-dylibs",
+    "tls-native",
+] }
 openvino = { version = "=0.11.2", features = ["runtime-linking"] }
 openvino-sys = { version = "=0.11.2", features = ["runtime-linking"] }
 libloading = "0.9"
 regex = "1"
-tokenizers = { version = "=0.23.2", default-features = false, features = ["onig"] }
+tokenizers = { version = "=0.23.2", default-features = false, features = [
+    "onig",
+] }
 
 [patch.crates-io]
 # Remove this adapter when rav1e and tokenizers no longer require paste.
 paste = { path = "compat/paste" }
+
+[profile.release]
+debug = true

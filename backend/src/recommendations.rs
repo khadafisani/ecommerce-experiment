@@ -302,6 +302,7 @@ async fn candidate_ids(
                 negative,
             }))
             .using(embeddings::MODEL)
+            .params(crate::search::qdrant_index::rescore_params())
             .filter(product_filter(filters, excluded))
             .limit(limit as u64);
         qdrant_ids(app, request).await
@@ -548,6 +549,7 @@ async fn rank_explore_categories(
                     negative: Vec::new(),
                 }))
                 .using(embeddings::MODEL)
+                .params(crate::search::qdrant_index::rescore_params())
                 .filter(product_filter(&category_filter, excluded))
                 .limit(EXPLORE_TIER as u64)
                 .build(),

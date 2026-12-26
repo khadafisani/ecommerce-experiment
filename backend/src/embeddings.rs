@@ -1,17 +1,22 @@
 use std::{str::FromStr, sync::Arc, time::Duration};
 
 use anyhow::Context;
+use serde_json::json;
+use qdrant_client::Qdrant;
 use sqlx::{Connection, MySql, MySqlConnection, MySqlPool, QueryBuilder};
 use tokio::sync::{Mutex, OnceCell};
 
-mod gemma;
+use crate::search::qdrant_index;
+
+mod granite;
 pub(crate) mod storage;
 
-pub const MODEL: &str = "embeddinggemma2_512_v1";
-pub const DIMENSIONS: usize = 512;
+pub const MODEL: &str = "granite_embedding_97m_r2_384_v1";
+pub const DIMENSIONS: usize = 384;
 pub(crate) const LEGACY_MODEL: &str = "e5_small_v1";
+const PREVIOUS_MODELS: &[&str] = &[LEGACY_MODEL, "embeddinggemma2_512_v1"];
 const QUERY_EMBEDDING_BUDGET: Duration = Duration::from_secs(1);
-const BATCH_SIZE: usize = 16;
+const BATCH_SIZE: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Device {
@@ -32,7 +37,7 @@ impl FromStr for Device {
 }
 
 struct LoadedModel {
-    session: Arc<Mutex<gemma::Engine>>,
+    session: Arc<Mutex<granite::Engine>>,
 }
 
 #[derive(Clone)]
@@ -51,9 +56,9 @@ impl Embedder {
         let Some(cell) = &self.0 else { return Ok(()) };
         cell.get_or_try_init(|| async {
             tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-                let mut model = gemma::Engine::load(device)?;
+                let mut model = granite::Engine::load(device)?;
                 // The first Vulkan encode can compile shaders. Warm it outside the query timeout.
-                model.embed(&["task: search result | query: product".to_owned()])?;
+                model.embed(&["query: product".to_owned()])?;
                 tracing::info!(model = MODEL, ?device, "local text embedder ready");
                 Ok(LoadedModel {
                     session: Arc::new(Mutex::new(model)),
@@ -67,8 +72,8 @@ impl Embedder {
 
     pub async fn query(&self, query: &str) -> Option<Vec<f32>> {
         let model = &self.0.as_ref()?.get()?.session;
-        let query = format!("task: search result | query: {query}");
         // Give concurrent searches a chance to use the model before falling back.
+        let query = query.to_owned();
         let vectors = tokio::time::timeout(QUERY_EMBEDDING_BUDGET, async {
             let mut model = Arc::clone(model).lock_owned().await;
             tokio::task::spawn_blocking(move || model.embed(&[query])).await
@@ -91,12 +96,18 @@ impl Embedder {
         let Some(model) = self.0.as_ref().and_then(|value| value.get()) else {
             return Ok(None);
         };
-        let Ok(mut session) = Arc::clone(&model.session).try_lock_owned() else {
+        let Ok(mut session) = tokio::time::timeout(
+            Duration::from_secs(2),
+            Arc::clone(&model.session).lock_owned(),
+        )
+        .await
+        else {
             return Ok(None);
         };
         let count = passages.len();
         let vectors =
             tokio::task::spawn_blocking(move || embed_passages(&mut session, passages)).await??;
+        tokio::time::sleep(Duration::from_millis(5)).await;
         anyhow::ensure!(
             vectors.len() == count && vectors.iter().all(|vector| valid_vector(vector)),
             "invalid canonical product embedding batch"
@@ -106,7 +117,7 @@ impl Embedder {
 }
 
 fn embed_passages(
-    model: &mut gemma::Engine,
+    model: &mut granite::Engine,
     passages: Vec<String>,
 ) -> anyhow::Result<Vec<Vec<f32>>> {
     let inputs: Vec<_> = passages
@@ -146,8 +157,7 @@ pub async fn enqueue(conn: &mut MySqlConnection, products: &[i64]) -> anyhow::Re
         " ON DUPLICATE KEY UPDATE
          embedding=IF(model<>VALUES(model) OR fingerprint<>VALUES(fingerprint),NULL,embedding),
          embedding_zstd=IF(model<>VALUES(model) OR fingerprint<>VALUES(fingerprint),NULL,embedding_zstd),
-         next_attempt_at=IF(model<>VALUES(model) OR fingerprint<>VALUES(fingerprint)
-                            OR (embedding IS NULL AND embedding_zstd IS NULL AND next_attempt_at IS NULL),
+         next_attempt_at=IF(model<>VALUES(model) OR fingerprint<>VALUES(fingerprint),
                             UTC_TIMESTAMP(6),next_attempt_at),
          model=VALUES(model),fingerprint=VALUES(fingerprint)",
     );
@@ -155,14 +165,22 @@ pub async fn enqueue(conn: &mut MySqlConnection, products: &[i64]) -> anyhow::Re
     Ok(())
 }
 
+const FETCH_SIZE: usize = 256;
+
 #[derive(sqlx::FromRow)]
 struct Pending {
     product_id: i64,
     fingerprint: String,
     passage: Option<String>,
+    current: Option<String>,
 }
 
-async fn publish(pool: &MySqlPool, embedder: &Embedder) -> anyhow::Result<bool> {
+async fn publish(
+    pool: &MySqlPool,
+    qdrant: &Qdrant,
+    collection: &str,
+    embedder: &Embedder,
+) -> anyhow::Result<bool> {
     let Some(model) = embedder.0.as_ref().and_then(|value| value.get()) else {
         return Ok(false);
     };
@@ -177,121 +195,147 @@ async fn publish(pool: &MySqlPool, embedder: &Embedder) -> anyhow::Result<bool> 
     let jobs: Vec<Pending> = sqlx::query_as(
         "SELECT e.product_id,e.fingerprint,
             (SELECT t.passage FROM recommendation_product_text t
-             WHERE t.id=e.product_id AND SHA2(t.passage,256)=e.fingerprint) AS passage
+             WHERE t.id=e.product_id AND SHA2(t.passage,256)=e.fingerprint) AS passage,
+            (SELECT SHA2(t.passage,256) FROM recommendation_product_text t
+             WHERE t.id=e.product_id) AS current
          FROM product_embeddings e FORCE INDEX (embedding_model_due)
          WHERE e.model=? AND e.next_attempt_at<=UTC_TIMESTAMP(6)
          ORDER BY e.next_attempt_at,e.product_id LIMIT ?",
     )
     .bind(MODEL)
-    .bind(BATCH_SIZE as u32)
+    .bind(FETCH_SIZE as u32)
     .fetch_all(&mut connection)
     .await?;
     if jobs.is_empty() {
-        // Promote only a small batch of active E5 rows when the live queue is drained.
-        let ids: Vec<i64> = sqlx::query_scalar(
-            "SELECT e.product_id FROM product_embeddings e FORCE INDEX (product_embedding_model)
-             WHERE e.model=? AND (
-                 SELECT 1 FROM products p JOIN shops s ON s.id=p.shop_id
-                 WHERE p.id=e.product_id AND p.status='active' AND NOT s.suspended LIMIT 1
-             )=1 ORDER BY e.product_id LIMIT 128",
-        )
-        .bind(LEGACY_MODEL)
-        .fetch_all(&mut connection)
-        .await?;
-        if ids.is_empty() {
-            return Ok(false);
+        // Promote a small batch of active rows from previous models when the live queue is drained.
+        for previous in PREVIOUS_MODELS {
+            let ids: Vec<i64> = sqlx::query_scalar(
+                "SELECT candidates.product_id FROM (
+                     SELECT product_id FROM product_embeddings FORCE INDEX (product_embedding_model)
+                     WHERE model=? ORDER BY product_id LIMIT 128
+                 ) candidates
+                 STRAIGHT_JOIN products p ON p.id=candidates.product_id
+                 STRAIGHT_JOIN shops s ON s.id=p.shop_id
+                 WHERE p.status='active' AND NOT s.suspended
+                 ORDER BY candidates.product_id",
+            )
+            .bind(previous)
+            .fetch_all(&mut connection)
+            .await?;
+            if ids.is_empty() {
+                continue;
+            }
+            enqueue(&mut connection, &ids).await?;
+            return Ok(true);
         }
-        enqueue(&mut connection, &ids).await?;
-        return Ok(true);
+        return Ok(false);
     }
-    let mut passages = Vec::with_capacity(jobs.len());
-    let jobs: Vec<_> = jobs
-        .into_iter()
-        .map(|job| {
-            let has_passage = job.passage.is_some();
-            passages.extend(job.passage);
-            (job.product_id, job.fingerprint, has_passage)
-        })
-        .collect();
-    let mut vectors = if passages.is_empty() {
-        Vec::new().into_iter()
-    } else {
-        let count = passages.len();
-        let mut session = Arc::clone(&model.session).lock_owned().await;
-        let vectors =
-            tokio::task::spawn_blocking(move || embed_passages(&mut session, passages)).await??;
-        anyhow::ensure!(vectors.len() == count, "Embedding batch size mismatch");
-        vectors.into_iter()
-    };
-    let mut compressor = storage::compressor()?;
-    for (product_id, fingerprint, has_passage) in jobs {
-        let vector = if has_passage { vectors.next() } else { None };
-        let mut tx = connection.begin().await?;
-        // Read and lock the current versioned rows before updating the queue row.
-        // MariaDB can hide those rows when the view is read inside UPDATE.
-        let current: Option<String> = sqlx::query_scalar(
-            "SELECT SHA2(passage,256) FROM recommendation_product_text WHERE id=? FOR UPDATE",
-        )
-        .bind(product_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if current.as_deref() != Some(fingerprint.as_str()) {
-            // enqueue() will requeue this row if the product becomes eligible again.
-            sqlx::query(
-                "UPDATE product_embeddings SET next_attempt_at=NULL
-                 WHERE product_id=? AND model=? AND fingerprint=? AND next_attempt_at IS NOT NULL",
-            )
-            .bind(product_id)
-            .bind(MODEL)
-            .bind(&fingerprint)
-            .execute(&mut *tx)
-            .await?;
-            tx.commit().await?;
-            continue;
+
+    let mut points = Vec::new();
+    let mut completed = Vec::new();
+    let mut cleared = Vec::new();
+    let mut retry = Vec::new();
+
+    for chunk in jobs.chunks(BATCH_SIZE) {
+        let mut passages = Vec::new();
+        for job in chunk {
+            if let Some(passage) = &job.passage {
+                passages.push(passage.clone());
+            }
         }
-        let Some(vector) = vector else {
-            tx.commit().await?;
-            continue;
+        let mut vectors = if passages.is_empty() {
+            Vec::new().into_iter()
+        } else {
+            let count = passages.len();
+            let mut session = Arc::clone(&model.session).lock_owned().await;
+            let vectors =
+                tokio::task::spawn_blocking(move || embed_passages(&mut session, passages)).await??;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            anyhow::ensure!(vectors.len() == count, "Embedding batch size mismatch");
+            vectors.into_iter()
         };
-        if !valid_vector(&vector) {
-            sqlx::query(
-                "UPDATE product_embeddings SET next_attempt_at=UTC_TIMESTAMP(6)+INTERVAL 60 SECOND
-                 WHERE product_id=? AND model=? AND fingerprint=?",
-            )
-            .bind(product_id)
-            .bind(MODEL)
-            .bind(&fingerprint)
-            .execute(&mut *tx)
-            .await?;
-            tx.commit().await?;
-            continue;
+        for job in chunk {
+            let vector = if job.passage.is_some() {
+                vectors.next()
+            } else {
+                None
+            };
+            if job.current.as_deref() != Some(job.fingerprint.as_str()) {
+                cleared.push(job.product_id);
+                continue;
+            }
+            let Some(vector) = vector else {
+                continue;
+            };
+            if !valid_vector(&vector) {
+                retry.push(job.product_id);
+                continue;
+            }
+            points.push(qdrant_index::vector(
+                u64::try_from(job.product_id)?.into(),
+                vector,
+            )?);
+            completed.push((job.product_id, job.fingerprint.clone()));
         }
-        let updated = sqlx::query(
-            "UPDATE product_embeddings SET embedding_zstd=?,embedding=NULL,next_attempt_at=NULL
-             WHERE product_id=? AND model=? AND fingerprint=? AND next_attempt_at IS NOT NULL",
+    }
+
+    if !points.is_empty() {
+        qdrant_index::update_vectors(qdrant, collection, points).await?;
+    }
+    if !completed.is_empty() {
+        let pairs = serde_json::to_string(
+            &completed
+                .iter()
+                .map(|(id, fingerprint)| json!({"id": id, "fingerprint": fingerprint}))
+                .collect::<Vec<_>>(),
+        )?;
+        sqlx::query(
+            "UPDATE product_embeddings e
+             JOIN JSON_TABLE(?, '$[*]' COLUMNS(id BIGINT PATH '$.id', fingerprint CHAR(64) PATH '$.fingerprint')) j
+               ON e.product_id=j.id AND e.model=? AND BINARY e.fingerprint=BINARY j.fingerprint
+             SET e.next_attempt_at=NULL,e.embedding=NULL,e.embedding_zstd=NULL
+             WHERE e.next_attempt_at IS NOT NULL",
         )
-        .bind(storage::encode(&mut compressor, &vector)?)
-        .bind(product_id)
+        .bind(pairs)
         .bind(MODEL)
-        .bind(&fingerprint)
-        .execute(&mut *tx)
+        .execute(&mut connection)
         .await?;
-        if updated.rows_affected() > 0 {
-            sqlx::query(
-                "INSERT INTO search_sync_jobs(entity_type,entity_id) VALUES ('product',?)
-                 ON DUPLICATE KEY UPDATE revision=revision+1,updated_at=CURRENT_TIMESTAMP(6)",
-            )
-            .bind(product_id)
-            .execute(&mut *tx)
-            .await?;
+    }
+    if !cleared.is_empty() {
+        let mut update = QueryBuilder::<MySql>::new(
+            "UPDATE product_embeddings SET next_attempt_at=NULL WHERE model=",
+        );
+        update.push_bind(MODEL).push(" AND next_attempt_at IS NOT NULL AND product_id IN (");
+        let mut ids = update.separated(",");
+        for id in &cleared {
+            ids.push_bind(*id);
         }
-        tx.commit().await?;
+        ids.push_unseparated(")");
+        update.build().execute(&mut connection).await?;
+    }
+    if !retry.is_empty() {
+        let mut update = QueryBuilder::<MySql>::new(
+            "UPDATE product_embeddings SET next_attempt_at=UTC_TIMESTAMP(6)+INTERVAL 60 SECOND WHERE model=",
+        );
+        update.push_bind(MODEL).push(" AND product_id IN (");
+        let mut ids = update.separated(",");
+        for id in &retry {
+            ids.push_bind(*id);
+        }
+        ids.push_unseparated(")");
+        update.build().execute(&mut connection).await?;
     }
     connection.close().await?;
     Ok(true)
 }
-
-pub async fn worker(pool: MySqlPool, embedder: Embedder, recommendations: bool, device: Device) {
+pub async fn worker(
+    pool: MySqlPool,
+    qdrant: Qdrant,
+    collection: String,
+    embedder: Embedder,
+    recommendations: bool,
+    device: Device,
+) {
     if recommendations {
         tokio::spawn(prune_signals(pool.clone()));
     }
@@ -299,7 +343,7 @@ pub async fn worker(pool: MySqlPool, embedder: Embedder, recommendations: bool, 
         match embedder
             .initialize(device)
             .await
-            .context("loading EmbeddingGemma 2")
+            .context("loading Granite Embedding 97M R2")
         {
             Ok(()) => break,
             Err(error) => {
@@ -309,8 +353,8 @@ pub async fn worker(pool: MySqlPool, embedder: Embedder, recommendations: bool, 
         }
     }
     loop {
-        let delay = match publish(&pool, &embedder).await {
-            Ok(true) => Duration::from_millis(100),
+        let delay = match publish(&pool, &qdrant, &collection, &embedder).await {
+            Ok(true) => Duration::from_millis(5),
             Ok(false) => Duration::from_secs(3),
             Err(error) => {
                 tracing::warn!(%error, "catalog embeddings paused; pending work will be retried");
@@ -353,7 +397,7 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires setup-embeddings.ps1 and a Vulkan device"]
-    async fn gemma_returns_normalized_mrl_vectors() -> anyhow::Result<()> {
+    async fn granite_returns_normalized_vectors() -> anyhow::Result<()> {
         dotenvy::from_path(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".env")).ok();
         let embedder = Embedder::new(true);
         embedder.initialize(Device::Vulkan).await?;
@@ -370,7 +414,7 @@ mod tests {
             .context("query embedding unavailable")?;
         assert_ne!(docs[0], docs[1]);
         for vector in std::iter::once(&query).chain(&docs) {
-            assert_eq!(vector.len(), 512);
+            assert_eq!(vector.len(), 384);
             let norm = vector.iter().map(|value| value * value).sum::<f32>();
             assert!((norm - 1.0).abs() < 1e-5);
         }
