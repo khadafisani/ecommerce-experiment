@@ -5,9 +5,9 @@ use qdrant_client::{
     Payload, Qdrant,
     qdrant::{
         CollectionInfo, Condition, CreateCollectionBuilder, CreateFieldIndexCollectionBuilder,
-        CreateVectorNameRequestBuilder, Datatype, DeletePointsBuilder, DeleteVectorNameRequestBuilder,
-        DenseVectorCreationConfigBuilder, Distance, FieldType, Filter, Fusion,
-        HnswConfigDiffBuilder, IndexingAlgorithm, IndexingEffort,
+        CreateVectorNameRequestBuilder, Datatype, DeletePointsBuilder,
+        DeleteVectorNameRequestBuilder, DenseVectorCreationConfigBuilder, Distance, FieldType,
+        Filter, Fusion, HnswConfigDiffBuilder, IndexingAlgorithm, IndexingEffort,
         Memory::{self, Cold},
         PointId, PointStruct, PointVectors, PointsIdsList, PointsSelector, PointsUpdateOperation,
         PrefetchQueryBuilder, QuantizationSearchParamsBuilder, Query, QueryPointsBuilder,
@@ -356,9 +356,7 @@ pub(crate) async fn delete_vector_name(
     vector_name: &str,
 ) -> anyhow::Result<()> {
     client
-        .delete_vector_name(
-            DeleteVectorNameRequestBuilder::new(collection, vector_name).wait(true),
-        )
+        .delete_vector_name(DeleteVectorNameRequestBuilder::new(collection, vector_name).wait(true))
         .await?;
     Ok(())
 }
@@ -394,6 +392,7 @@ pub(super) async fn lexical(
     field: &str,
     query: &str,
     limit: usize,
+    offset: usize,
     all_terms: bool,
     payload: bool,
 ) -> anyhow::Result<Vec<ScoredPoint>> {
@@ -405,6 +404,7 @@ pub(super) async fn lexical(
         .query(text_query(query))
         .using(field)
         .limit(limit as u64)
+        .offset(offset as u64)
         .with_payload(payload);
     if all_terms {
         request = request.filter(Filter::must([Condition::matches_text(field, query)]));
@@ -417,24 +417,29 @@ pub(super) async fn hybrid(
     collection: &str,
     query: &str,
     vector: Vec<f32>,
+    limit: usize,
+    offset: usize,
+    payload: bool,
 ) -> anyhow::Result<Vec<ScoredPoint>> {
+    let prefetch_limit = (offset + limit).max(32) as u64;
     let request = QueryPointsBuilder::new(collection)
         .prefetch(vec![
             PrefetchQueryBuilder::default()
                 .query(text_query(query))
                 .using(TEXT)
-                .limit(32u64)
+                .limit(prefetch_limit)
                 .build(),
             PrefetchQueryBuilder::default()
                 .query(Query::new_nearest(vector))
                 .using(embeddings::MODEL)
                 .params(rescore_params())
                 .score_threshold(0.80_f32)
-                .limit(32u64)
+                .limit(prefetch_limit)
                 .build(),
         ])
         .query(Query::new_fusion(Fusion::Rrf))
-        .with_payload(true)
-        .limit(12u64);
+        .with_payload(payload)
+        .limit(limit as u64)
+        .offset(offset as u64);
     Ok(client.query(request).await?.result)
 }

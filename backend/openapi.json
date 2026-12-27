@@ -548,7 +548,7 @@
           "Catalog"
         ],
         "summary": "Search the storefront",
-        "description": "Set suggest=true for keyword and shop autocomplete. Submitted searches return product and shop results.",
+        "description": "Set suggest=true for keyword and shop autocomplete. Submitted searches return Qdrant product payloads, 12 per page, up to 300 products total.",
         "security": [],
         "parameters": [
           {
@@ -563,6 +563,16 @@
             "in": "query",
             "schema": {
               "type": "boolean"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Numeric offset returned by the previous submitted search page.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 300
             }
           }
         ],
@@ -2930,6 +2940,53 @@
           },
           "name": {
             "type": "string"
+          },
+          "image": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "shop": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "shop_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "category_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "category": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "brand": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lowest_price": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "stock_price": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "search_text": {
+            "type": "string"
           }
         },
         "required": [
@@ -2942,18 +2999,28 @@
         "properties": {
           "items": {
             "type": "array",
+            "description": "Product payloads returned by Qdrant for submitted searches.",
             "items": {
               "$ref": "#/components/schemas/SearchHit"
             }
           },
           "shops": {
             "type": "array",
+            "description": "Shop matches on the first submitted-search page and shop suggestions for suggest=true autocomplete.",
             "items": {
               "$ref": "#/components/schemas/SearchHit"
             }
           },
+          "cursor": {
+            "description": "Numeric offset for the next page of submitted search products, or null when there are no more results.",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "keywords": {
             "type": "array",
+            "description": "Keyword suggestions; present only for suggest=true autocomplete.",
             "items": {
               "type": "object",
               "properties": {
@@ -2968,9 +3035,7 @@
           }
         },
         "required": [
-          "items",
-          "shops",
-          "keywords"
+          "items"
         ]
       },
       "Register": {

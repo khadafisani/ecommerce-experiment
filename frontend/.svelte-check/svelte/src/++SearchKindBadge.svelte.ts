@@ -1,10 +1,9 @@
 ///<reference types="svelte" />
 ;
-import type { SearchHit } from './api';
+  import type { SearchHit } from './api';
 
 ;type $$ComponentProps =  { kind: SearchHit['kind'] };function $$render() {
 
-  
 
   let { kind }:/*Ωignore_startΩ*/$$ComponentProps/*Ωignore_endΩ*/ = $props();
 ;

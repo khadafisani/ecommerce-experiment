@@ -77,7 +77,7 @@ The embedding worker loads Granite during startup when either feature is enabled
 
 ### Upgrade an existing E5 catalog
 
-Start the backend with `EMBEDDINGS_DEVICE=vulkan`. To move an existing catalog to Granite, run `cargo run --release --locked -- --migrate-granite` from `backend/`. It requeues listing, canonical, and keyword rows for the `granite_embedding_97m_r2_384_v1` model and removes the previous Qdrant vector names. The running backend worker then fills the Granite vectors in the background at roughly 200+ products per second, and a later `--backfill-embeddings` pass can republish compressed listing vectors from MariaDB.
+Start the backend with `EMBEDDINGS_DEVICE=vulkan`. To move an existing catalog to Granite, run `cargo run --release --locked -- --migrate-granite` from `backend/`. It requeues listing, canonical, and keyword rows for the `granite_embedding_97m_r2_384_v1` model and removes the previous E5 and EmbeddingGemma named vectors from both Qdrant listing and canonical collections. The running backend worker then fills Granite vectors in the background at roughly 200+ products per second, and a later `--backfill-embeddings` pass can republish compressed listing vectors from MariaDB.
 
 The workers generate Gemma embeddings for new listings and queue active E5 listings in batches after processing the listing jobs that are already due. With semantic search enabled, the workers also migrate canonical product and keyword embeddings. Listing and canonical vectors are written to Qdrant; MariaDB retains temporary Zstandard-compressed listing and canonical vectors until the migration backfill completes, while keyword embeddings remain in MariaDB for Meilisearch.
 

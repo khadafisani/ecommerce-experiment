@@ -1,7 +1,7 @@
 ///<reference types="svelte" />
 ;
 ;type $$ComponentProps =  {
-    cursor: number | null;
+    cursor: number | string | null;
     loading: boolean;
     error: string;
     next: () => void;

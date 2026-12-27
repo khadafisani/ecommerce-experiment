@@ -20,7 +20,7 @@ Object.defineProperties(globalThis, {
   location: { value: new URL('https://market.example'), configurable: true },
 });
 
-const { api, authenticate, guestCart, guestSession, initializeSession, isPublicMedia, localRedirect, logout, signedIn, trackingUrl, watchSessionIdentity } = await import('../src/api');
+const { api, appendSearchGroups, authenticate, groupSearchHits, guestCart, guestSession, initializeSession, isPublicMedia, localRedirect, logout, signedIn, trackingUrl, watchSessionIdentity } = await import('../src/api');
 const realFetch = globalThis.fetch;
 const expired = () => Response.json({ error: 'Session expired' }, { status: 401 });
 
@@ -42,6 +42,43 @@ test('restricts customer attachment and tracking link destinations', () => {
   expect(isPublicMedia('/catalog/hero.jpg')).toBe(false);
   expect(trackingUrl('https://courier.example/track/42')).toBe('https://courier.example/track/42');
   expect(trackingUrl('ftp://courier.example/track/42')).toBeUndefined();
+});
+
+test('groups submitted product payloads and appends unique pages', () => {
+  const first = groupSearchHits({
+    items: Array.from({ length: 12 }, (_, index) => ({
+      id: index + 1,
+      name: `Product ${index + 1}`,
+      image: `/uploads/${index + 1}.avif`,
+      shop: 'Ball Shop',
+      lowest_price: 1000,
+    })),
+    cursor: 12,
+  });
+  const second = groupSearchHits({
+    items: [
+      { id: 12, name: 'Duplicate product', shop: 'Ball Shop', lowest_price: 1000 },
+      { id: 13, name: 'Product 13', shop: 'Ball Shop', lowest_price: 2000 },
+    ],
+    cursor: null,
+  });
+  const combined = appendSearchGroups(first, second);
+  expect(first.products).toHaveLength(12);
+  expect(first.shops).toHaveLength(0);
+  expect(first.products[0]).toMatchObject({ kind: 'product', image: '/uploads/1.avif', shop: 'Ball Shop' });
+  expect(combined.products.map(hit => hit.id)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+  expect(combined.shops).toHaveLength(0);
+});
+
+test('groups autocomplete shops and keywords separately from products', () => {
+  const groups = groupSearchHits({
+    items: [],
+    shops: [{ id: 7, name: 'Ball Shop' }],
+    keywords: [{ phrase: 'ball' }],
+  });
+  expect(groups.products).toHaveLength(0);
+  expect(groups.shops.map(hit => hit.id)).toEqual([7]);
+  expect(groups.shops[0]).toMatchObject({ kind: 'shop', name: 'Ball Shop' });
 });
 
 test('ignores malformed and duplicate legacy cart entries', () => {

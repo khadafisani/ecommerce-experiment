@@ -10,22 +10,41 @@ export type SearchHit = {
   lowest_price?:number|null;
 };
 type SearchDocument = Omit<SearchHit,'kind'>;
-export type SearchResponse = (
-  { items: SearchHit[] } | { items: SearchDocument[]; shops: SearchDocument[] }
-) & { keywords?: { phrase: string }[]; corrected_query?: string };
+export type SearchResponse = {
+  items: (SearchDocument & { kind?: 'product' | 'shop' })[];
+  shops?: SearchDocument[];
+  cursor?: number | null;
+  keywords?: { phrase: string }[];
+  corrected_query?: string;
+};
 export type SearchGroups = { products: SearchHit[]; shops: SearchHit[] };
 
 export function groupSearchHits(response: SearchResponse): SearchGroups {
-  if ('shops' in response) {
-    return {
-      products: response.items.slice(0, 6).map(product => ({ ...product, kind: 'product' })),
-      shops: response.shops.slice(0, 4).map(shop => ({ ...shop, kind: 'shop' })),
-    };
+  const products: SearchHit[] = [];
+  const shops: SearchHit[] = [];
+  for (const hit of response.items) {
+    if (hit.kind === 'shop') shops.push({ ...hit, kind: 'shop' });
+    else products.push({ ...hit, kind: 'product' });
   }
-  // Older backend builds can return a single array with kind on each result.
+  for (const shop of response.shops ?? []) shops.push({ ...shop, kind: 'shop' });
+  return { products, shops };
+}
+
+function appendUniqueHits(current: SearchHit[], incoming: SearchHit[]) {
+  const seen = new Set(current.map(hit => hit.id));
+  const appended = [];
+  for (const hit of incoming) {
+    if (seen.has(hit.id)) continue;
+    seen.add(hit.id);
+    appended.push(hit);
+  }
+  return [...current, ...appended];
+}
+
+export function appendSearchGroups(current: SearchGroups, incoming: SearchGroups): SearchGroups {
   return {
-    products: response.items.filter(hit => hit.kind === 'product').slice(0, 6),
-    shops: response.items.filter(hit => hit.kind === 'shop').slice(0, 4),
+    products: appendUniqueHits(current.products, incoming.products),
+    shops: appendUniqueHits(current.shops, incoming.shops),
   };
 }
 export const searchHitPath = (hit: Pick<SearchHit,'kind'|'id'>) => '/' + hit.kind + '/' + hit.id;

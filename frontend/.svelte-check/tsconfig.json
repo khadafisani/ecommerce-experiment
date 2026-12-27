@@ -21,14 +21,20 @@
   "exclude": [
     "../src/App.svelte",
     "../src/AreaChart.svelte",
+    "../src/CategoryNav.svelte",
+    "../src/CategoryShortcutsEditor.svelte",
     "../src/Chart.svelte",
     "../src/CursorMore.svelte",
     "../src/Fields.svelte",
     "../src/ProductGrid.svelte",
     "../src/ProductInitials.svelte",
+    "../src/RecordHistory.svelte",
+    "../src/ResponsiveImage.svelte",
+    "../src/ScrollToTop.svelte",
     "../src/SearchBar.svelte",
     "../src/SearchKindBadge.svelte",
     "../src/Shopping.svelte",
+    "../src/TaxonomyBrowser.svelte",
     "../src/Workspace.svelte"
   ]
 }

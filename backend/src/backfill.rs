@@ -223,7 +223,8 @@ const PREVIOUS_MODELS: &[&str] = &["e5_small_v1", "embeddinggemma2_512_v1"];
 pub async fn migrate_embeddings(
     db: &MySqlPool,
     qdrant: &Qdrant,
-    collection: &str,
+    listings: &str,
+    canonical_collection: &str,
 ) -> anyhow::Result<()> {
     let mut conn = MySqlConnection::connect_with(&db.connect_options()).await?;
     let locked: Option<i32> = sqlx::query_scalar(
@@ -265,13 +266,13 @@ pub async fn migrate_embeddings(
     tracing::info!(keywords, "keyword embeddings queued for Granite");
     conn.close().await?;
 
-    for model in PREVIOUS_MODELS {
-        match crate::search::qdrant_index::delete_vector_name(qdrant, collection, model).await {
-            Ok(()) => {
-                tracing::info!(collection, model, "removed Qdrant vector name")
-            }
-            Err(error) => {
-                tracing::warn!(collection, model, %error, "could not remove Qdrant vector name")
+    for collection in [listings, canonical_collection] {
+        for model in PREVIOUS_MODELS {
+            match crate::search::qdrant_index::delete_vector_name(qdrant, collection, model).await {
+                Ok(()) => tracing::info!(collection, model, "removed Qdrant vector name"),
+                Err(error) => {
+                    tracing::warn!(collection, model, %error, "could not remove Qdrant vector name")
+                }
             }
         }
     }

@@ -59,11 +59,18 @@ async fn availability(State(app): State<App>, Json(items): Json<Vec<Pick>>) -> R
         return Err(Error::bad("Select up to 100 items"));
     }
     let ids = json!(items.iter().map(|p| p.id).collect::<Vec<_>>()).to_string();
-    let query = format!("{LINE} WHERE JSON_CONTAINS(?,JSON_ARRAY(v.id))");
-    let lines: Vec<Line> = sqlx::query_as(sqlx::AssertSqlSafe(query))
-        .bind(ids)
-        .fetch_all(&app.db)
-        .await?;
+    let lines: Vec<Line> = sqlx::query_as(
+        "SELECT v.id,v.product_id,p.shop_id,p.name AS product_name,s.name AS shop,
+                v.name AS variant,v.subvariant,v.price,v.stock,v.grams,
+                (v.enabled AND p.status='active' AND NOT s.suspended) AS available
+         FROM JSON_TABLE(?, '$[*]' COLUMNS(id BIGINT PATH '$')) wanted
+         STRAIGHT_JOIN variants v ON v.id=wanted.id
+         JOIN products p ON p.id=v.product_id
+         JOIN shops s ON s.id=p.shop_id",
+    )
+    .bind(ids)
+    .fetch_all(&app.db)
+    .await?;
     Ok(Json(json!(items.into_iter().map(|pick| {
         let line = lines.iter().find(|line| line.id == pick.id);
         let reason = match line {

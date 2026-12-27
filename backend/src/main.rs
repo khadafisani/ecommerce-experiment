@@ -389,7 +389,13 @@ async fn main() -> anyhow::Result<()> {
     }
     if migrate_embeddings {
         let search = search::Search::new(false, embeddings::Embedder::new(false))?;
-        return backfill::migrate_embeddings(&db, &search.qdrant, &search.products).await;
+        return backfill::migrate_embeddings(
+            &db,
+            &search.qdrant,
+            &search.products,
+            &search.canonical,
+        )
+        .await;
     }
     if backfill_embeddings {
         let search = search::Search::new(false, embeddings::Embedder::new(false))?;

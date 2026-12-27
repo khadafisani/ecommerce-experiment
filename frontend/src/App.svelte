@@ -1,12 +1,13 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { ArrowRight, Bell, ChevronDown, ChevronRight, Package, ShoppingBag, Store, Truck, UserRound } from '@lucide/svelte';
-  import { api, authenticate, exploreRecommendations, groupSearchHits, guestCart, guestSession, key, localRedirect, logout, message, params, signedIn, watchSessionIdentity, type Row, type SearchGroups, type SearchResponse } from './api';
+  import { api, appendSearchGroups, authenticate, exploreRecommendations, groupSearchHits, guestCart, guestSession, key, localRedirect, logout, message, params, signedIn, watchSessionIdentity, type Row, type SearchGroups, type SearchResponse } from './api';
   import { CursorPager } from './cursor-pager.svelte';
   import CursorMore from './CursorMore.svelte';
   import CategoryNav from './CategoryNav.svelte';
   import ProductGrid from './ProductGrid.svelte';
   import SearchBar from './SearchBar.svelte';
+  import ScrollToTop from './ScrollToTop.svelte';
   import Fields, {type Field} from './Fields.svelte';
   import ResponsiveImage from './ResponsiveImage.svelte';
   const parts = location.pathname.split('/').filter(Boolean);
@@ -27,6 +28,9 @@
   const storefrontHome = page === '' && !category;
   let account = $state<Row|null>(null), cartCount = $state(guestCart().reduce((sum,row)=>sum+row.quantity,0));
   let searchGroups = $state.raw<SearchGroups>({ products: [], shops: [] });
+  let searchCursor = $state<number|null>(null);
+  let searchLoadingMore = $state(false);
+  let searchMoreError = $state('');
   let correctedQuery = $state('');
   const pager = new CursorPager<Row & {id:number}, number | string>();
   let sort = $state<'for-you' | 'newest' | 'oldest'>(storefrontHome ? 'for-you' : 'newest');
@@ -67,12 +71,31 @@
       await pager.reset((cursor, signal)=>api('/products'+params({...filters,cursor}), 'GET', undefined, true, signal));
       return;
     }
-    busy=true;error='';correctedQuery='';
+    busy=true;error='';searchMoreError='';searchLoadingMore=false;searchCursor=null;correctedQuery='';
+    searchGroups={products:[],shops:[]};
     try {
       const result=await api<SearchResponse>('/search'+params({q:search.get('q')}), 'GET', undefined, true, lifetime.signal);
+      if (lifetime.signal.aborted || revision !== catalogRevision) return;
       searchGroups=groupSearchHits(result);
+      searchCursor=result.cursor ?? null;
       correctedQuery=result.corrected_query ?? '';
-    }catch(e){if(!lifetime.signal.aborted)error=message(e);}finally{busy=false;}
+    }catch(e){if(!lifetime.signal.aborted&&revision===catalogRevision)error=message(e);}
+    finally{if(revision===catalogRevision)busy=false;}
+  }
+
+  async function loadMoreSearch() {
+    if (searchLoadingMore || searchCursor === null) return;
+    const revision = catalogRevision;
+    const cursor = searchCursor;
+    searchLoadingMore=true;
+    searchMoreError='';
+    try {
+      const result=await api<SearchResponse>('/search'+params({q:search.get('q'),cursor}), 'GET', undefined, true, lifetime.signal);
+      if (lifetime.signal.aborted || revision !== catalogRevision) return;
+      searchGroups=appendSearchGroups(searchGroups, groupSearchHits(result));
+      searchCursor=result.cursor ?? null;
+    }catch(e){if(!lifetime.signal.aborted&&revision===catalogRevision)searchMoreError=message(e);}
+    finally{if(revision===catalogRevision)searchLoadingMore=false;}
   }
 
   function selectSort(event: Event & { currentTarget: HTMLSelectElement }) {
@@ -206,13 +229,14 @@
         {#if searchGroups.products.length}
           <section class="search-result-group" aria-labelledby="search-products-title">
             <h3 id="search-products-title">Products</h3>
-            <ProductGrid items={searchGroups.products} showKinds/>
+            <ProductGrid items={searchGroups.products} deferOffscreen/>
           </section>
         {/if}
+        <CursorMore cursor={searchCursor} loading={searchLoadingMore} error={searchMoreError} next={loadMoreSearch}/>
         {#if searchGroups.shops.length}
           <section class="search-result-group" aria-labelledby="search-shops-title">
             <h3 id="search-shops-title">Shops</h3>
-            <ProductGrid items={searchGroups.shops} showKinds/>
+            <ProductGrid items={searchGroups.shops} showKinds deferOffscreen/>
           </section>
         {/if}
         {#if !searchGroups.products.length && !searchGroups.shops.length}
@@ -247,6 +271,9 @@
     {/await}
   {/if}
 </main>
+{#if portal === 'customer' && !authPage && browse}
+  <ScrollToTop />
+{/if}
 <footer class="site-footer"><div class="wrap"><a href="/" class="footer-brand">tosca<span>.</span> market</a><nav aria-label="Footer"><a href="/merchant">Merchant workspace</a><a href="/orders">My orders</a><a href="/admin/login">Admin</a></nav></div></footer>
 
 <script lang="ts" module>
@@ -254,6 +281,5 @@
 </script>
 
 <style>
-  .search-result-group + .search-result-group { margin-top: 24px; }
   .search-result-group h3 { margin: 0 0 10px; font-size: 16px; }
 </style>

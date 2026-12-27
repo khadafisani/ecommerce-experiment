@@ -65,6 +65,9 @@ async fn products(State(app): State<App>, Query(f): Query<Filter>) -> Result {
     let cursor = f.cursor.unwrap_or(if oldest { 0 } else { i64::MAX });
     let category = f.category.as_deref().filter(|name| !name.is_empty());
     let shop = f.shop.filter(|id| *id != 0);
+    if let Some(category_ids) = category.and_then(broad_category_aliases) {
+        return qdrant_broad_category_page(&app, category_ids, shop, cursor, oldest).await;
+    }
     let index = match (shop, category) {
         (_, Some(_)) => "product_category_status_id",
         (Some(_), _) => "product_shop_status_id",
@@ -88,6 +91,83 @@ async fn products(State(app): State<App>, Query(f): Query<Filter>) -> Result {
     query.push(cursor_sql).push_bind(cursor).push(sort_sql);
     let values = query.build_query_scalar().fetch_all(&app.db).await?;
     Ok(page(decode_rows(values)?))
+}
+
+async fn qdrant_broad_category_page(
+    app: &App,
+    category_ids: &[i64],
+    shop: Option<i64>,
+    cursor: i64,
+    oldest: bool,
+) -> Result {
+    use qdrant_client::qdrant::{
+        Condition, Direction, Filter, OrderByBuilder, Range, ScrollPointsBuilder,
+    };
+
+    let mut conditions = vec![Condition::matches("category_id", category_ids.to_vec())];
+    if let Some(shop_id) = shop {
+        conditions.push(Condition::matches("shop_id", shop_id));
+    }
+    conditions.push(Condition::range(
+        "id",
+        Range {
+            gt: oldest.then_some(cursor as f64),
+            lt: (!oldest).then_some(cursor as f64),
+            ..Default::default()
+        },
+    ));
+    let direction = if oldest {
+        Direction::Asc
+    } else {
+        Direction::Desc
+    };
+    let points = app
+        .search
+        .qdrant
+        .scroll(
+            ScrollPointsBuilder::new(&app.search.products)
+                .filter(Filter::must(conditions))
+                .limit(21)
+                .order_by(OrderByBuilder::new("id").direction(direction as i32))
+                .with_payload(true)
+                .with_vectors(false),
+        )
+        .await
+        .map_err(Error::internal)?
+        .result;
+    Ok(page(
+        points
+            .into_iter()
+            .filter_map(|point| crate::search::payload_object(point.id, point.payload))
+            .collect(),
+    ))
+}
+// Aggregate IDs avoid a taxonomy lookup on every storefront page.
+fn broad_category_aliases(category: &str) -> Option<&'static [i64]> {
+    match category {
+        "Electronics" => Some(&[
+            428535, 56, 76, 59, 58, 55, 62, 53, 61, 60, 57, 70, 64, 68, 77, 66, 74, 26, 73, 67, 208,
+        ]),
+        "Sports" => Some(&[247684, 185, 187, 214, 186, 66409]),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::broad_category_aliases;
+
+    #[test]
+    fn broad_electronics_and_sports_categories_cover_imported_taxonomy() {
+        let electronics = broad_category_aliases("Electronics").unwrap_or_default();
+        assert!(electronics.contains(&56));
+        assert!(electronics.contains(&64));
+
+        let sports = broad_category_aliases("Sports").unwrap_or_default();
+        assert!(sports.contains(&185));
+        assert!(sports.contains(&187));
+        assert!(broad_category_aliases("Women's Clothing").is_none());
+    }
 }
 
 pub(super) fn ordered_cards(

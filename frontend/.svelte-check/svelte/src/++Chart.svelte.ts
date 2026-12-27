@@ -1,10 +1,9 @@
 ///<reference types="svelte" />
 ;
-import AreaChart from './AreaChart.svelte';
+  import AreaChart from './AreaChart.svelte';
 
 ;type $$ComponentProps =  { title: string; points: { label: string; value: number | string }[]; pie?: boolean; currency?: boolean };function $$render() {
 
-  
   let { title, points, pie = false, currency = false }:/*Ωignore_startΩ*/$$ComponentProps/*Ωignore_endΩ*/ = $props();
   const palette = ['#137664','#ffbb66','#cf6354','#87968e','#74c6b5'];
   let total = $derived(points.reduce((sum,p)=>sum+Number(p.value),0));

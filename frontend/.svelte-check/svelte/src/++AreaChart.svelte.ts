@@ -1,12 +1,11 @@
 ///<reference types="svelte" />
 ;
-import { money } from './api';
+  import { money } from './api';
 ;
 
   type Point = { label: string; value: number | string };;
 ;type $$ComponentProps =  { title: string; points: Point[]; currency?: boolean };function $$render() {
 
-  
 
   let { title, points, currency = false }:/*Ωignore_startΩ*/$$ComponentProps/*Ωignore_endΩ*/ = $props();
   const chartId = $props.id();
