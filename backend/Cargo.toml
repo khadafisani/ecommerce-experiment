@@ -2,7 +2,7 @@
 name = "tosca-market"
 version = "0.3.1"
 edition = "2024"
-rust-version = "1.100.1"
+rust-version = "1.101.0"
 
 [dependencies]
 axum = { version = "=0.8.9", features = ["multipart"] }
