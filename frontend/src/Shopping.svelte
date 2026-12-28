@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { ArrowLeft, ArrowRight, CreditCard, MapPin, Package, ShoppingBag, Store, Truck } from '@lucide/svelte';
-  import { api, authenticate, checkedGuestCart, date, downloadReturnMedia, guestCart, guestSession, isPublicMedia, key, label, message, money, params, recommendedProducts, recordProductView, setGuest, signedIn, trackingUrl, type ItemPick, type Row } from './api';
+  import { api, authenticate, checkedGuestCart, date, downloadReturnMedia, guestCart, guestSession, isPublicMedia, key, label, message, money, params, productIdFromSlug, productSlug, recommendedProducts, recordProductView, setGuest, signedIn, trackingUrl, type ItemPick, type Row } from './api';
   import { CursorPager } from './cursor-pager.svelte';
   import CursorMore from './CursorMore.svelte';
   import ProductGrid from './ProductGrid.svelte';
@@ -9,7 +9,7 @@
   import ResponsiveImage from './ResponsiveImage.svelte';
   import Fields from './Fields.svelte';
   let {page,parts,changed}: {page:string;parts:string[];changed:()=>Promise<void>}=$props();
-  let id=$derived(Number(parts[1]));
+  let id=$derived(page==='product' ? productIdFromSlug(parts[1] ?? '') : Number(parts[1]));
   let authenticated=$state(signedIn());
   let data=$state<Row|null>(null), rows=$state<Row[]>([]), addresses=$state<Row[]>([]);
   let recommendations = $state.raw<Row[]>([]);
@@ -185,11 +185,16 @@
 {/snippet}
 {#snippet lines(items:Row[])}
   <div class="table-scroll"><table><thead><tr><th>Item</th><th>Variant</th><th>Quantity</th><th>Price</th></tr></thead>
-    <tbody>{#each items as item,i (i)}<tr><td><a href={'/product/'+item.product_id}>{item.product_name}</a></td><td>{item.variant_name??item.variant}</td><td>{item.quantity}</td><td>{money(item.price)}</td></tr>{/each}</tbody></table></div>
+    <tbody>{#each items as item,i (i)}<tr><td><a href={'/product/'+productSlug(item.product_name,item.product_id)}>{item.product_name}</a></td><td>{item.variant_name??item.variant}</td><td>{item.quantity}</td><td>{money(item.price)}</td></tr>{/each}</tbody></table></div>
 {/snippet}
 
 {#if error}<p class="error" role="alert">{error}</p>{/if}
-{#if loading}<p class="inline-empty">Loading…</p>
+{#if loading && page==='product'}
+  <div class="detail-grid detail-skeleton" role="status" aria-label="Loading product details">
+    <div class="skeleton-block image" aria-hidden="true"></div>
+    <div class="product-detail" aria-hidden="true"><div class="skeleton-block line shop"></div><div class="skeleton-block line title"></div><div class="skeleton-block line price"></div><div class="skeleton-block line description"></div><div class="skeleton-block line description"></div><div class="skeleton-block line button"></div></div>
+  </div>
+{:else if loading}<p class="inline-empty">Loading…</p>
 {:else if !authenticated&&(page==='orders'||page==='checkout'||page==='notifications'||formPage)}
   <section class="panel empty"><h1>{page==='checkout' && checkout?'How would you like to check out?':'Sign in to continue'}</h1><div class="actions"><a class="primary" href={'/login'+params({next:location.pathname+location.search})} onclick={()=>{if(page==='checkout')window.dispatchEvent(new Event('tosca-checkout-auth'));}}>Sign in <ArrowRight size={16}/></a>{#if page==='checkout'&&checkout}<button disabled={pending} onclick={continueAsGuest}>Continue as guest</button>{/if}</div></section>
 {:else if page==='product' && data}
@@ -219,8 +224,8 @@
     <div class="detail-grid cart-layout"><div class="panel cart-list">
       {#each rows as row (row.id)}<article class:unavailable={row.reason} class="cart-row">
         <input type="checkbox" aria-label={'Select '+row.product_name} value={row.id} bind:group={selected} disabled={Boolean(row.reason)}>
-        <a class="thumb" href={'/product/'+row.product_id} aria-label={row.product_name}>{#if row.image}<ResponsiveImage src={row.image} alt="" sizes="58px" uploadSize="thumbnail" />{:else}<ProductInitials name={row.product_name}/>{/if}</a>
-        <div class="cart-product"><a href={'/product/'+row.product_id}><strong>{row.product_name}</strong></a><small>{row.variant}{row.subvariant?' / '+row.subvariant:''} · {row.shop}</small><small>Added {ago(row.created_at).toLowerCase()}</small>{#if row.reason}<span class="badge">{row.reason}</span>{/if}</div>
+        <a class="thumb" href={'/product/'+productSlug(row.product_name,row.product_id)} aria-label={row.product_name}>{#if row.image}<ResponsiveImage src={row.image} alt="" sizes="58px" uploadSize="thumbnail" />{:else}<ProductInitials name={row.product_name}/>{/if}</a>
+        <div class="cart-product"><a href={'/product/'+productSlug(row.product_name,row.product_id)}><strong>{row.product_name}</strong></a><small>{row.variant}{row.subvariant?' / '+row.subvariant:''} · {row.shop}</small><small>Added {ago(row.created_at).toLowerCase()}</small>{#if row.reason}<span class="badge">{row.reason}</span>{/if}</div>
         <label class="quantity"><span class="sr-only">Quantity for {row.product_name}</span><input type="number" min="1" max="999" value={row.quantity} disabled={pending||Boolean(row.reason)} onchange={(e)=>changeQuantity(e,row)}></label>
         <strong>{money(row.price)}</strong><button class="text-button" disabled={pending} onclick={()=>updateCart(row,0)}>Remove</button>
       </article>{/each}
@@ -279,6 +284,20 @@
 {:else if !error}
   <section class="panel empty"><Package size={28}/><h1>Page unavailable</h1><a class="primary" href="/">Back to the marketplace</a></section>
 {/if}
+
+<style>
+  .skeleton-block { background: linear-gradient(90deg, #edf1ee 25%, #f7f9f7 45%, #edf1ee 65%); background-size: 220% 100%; border-radius: 5px; animation: shimmer 1.25s ease-in-out infinite; }
+  .detail-skeleton .image { aspect-ratio: 1 / 1; min-height: 320px; }
+  .detail-skeleton .product-detail { display: flex; flex-direction: column; align-items: flex-start; gap: 18px; }
+  .detail-skeleton .line { height: 13px; width: 85%; }
+  .detail-skeleton .shop { width: 34%; height: 11px; }
+  .detail-skeleton .title { width: 72%; height: 30px; }
+  .detail-skeleton .price { width: 28%; height: 20px; }
+  .detail-skeleton .description { width: 100%; }
+  .detail-skeleton .button { width: 46%; height: 42px; margin-top: 8px; }
+  @keyframes shimmer { to { background-position: -220% 0; } }
+  @media (prefers-reduced-motion: reduce) { .skeleton-block { animation: none; } }
+</style>
 
 {#if orderTracking}
   {@const courierLink = trackingUrl(orderTracking.courier_url)}

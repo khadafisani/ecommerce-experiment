@@ -1,11 +1,12 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { ArrowRight, Bell, ChevronDown, ChevronRight, Package, ShoppingBag, Store, Truck, UserRound } from '@lucide/svelte';
-  import { api, appendSearchGroups, authenticate, exploreRecommendations, groupSearchHits, guestCart, guestSession, key, localRedirect, logout, message, params, signedIn, watchSessionIdentity, type Row, type SearchGroups, type SearchResponse } from './api';
+  import { api, cachedPublicApi, appendSearchGroups, authenticate, exploreRecommendations, groupSearchHits, guestCart, guestSession, key, localRedirect, logout, message, params, signedIn, watchSessionIdentity, type Row, type SearchGroups, type SearchResponse } from './api';
   import { CursorPager } from './cursor-pager.svelte';
   import CursorMore from './CursorMore.svelte';
   import CategoryNav from './CategoryNav.svelte';
   import ProductGrid from './ProductGrid.svelte';
+  import ProductSkeleton from './ProductSkeleton.svelte';
   import SearchBar from './SearchBar.svelte';
   import ScrollToTop from './ScrollToTop.svelte';
   import Fields, {type Field} from './Fields.svelte';
@@ -68,13 +69,13 @@
         return;
       }
       const filters={category,sort,shop:page==='shop'?parts[1]:null};
-      await pager.reset((cursor, signal)=>api('/products'+params({...filters,cursor}), 'GET', undefined, true, signal));
+      await pager.reset((cursor, signal)=>cachedPublicApi('/products'+params({...filters,cursor}), signal));
       return;
     }
     busy=true;error='';searchMoreError='';searchLoadingMore=false;searchCursor=null;correctedQuery='';
     searchGroups={products:[],shops:[]};
     try {
-      const result=await api<SearchResponse>('/search'+params({q:search.get('q')}), 'GET', undefined, true, lifetime.signal);
+      const result=await cachedPublicApi<SearchResponse>('/search'+params({q:search.get('q')}), lifetime.signal);
       if (lifetime.signal.aborted || revision !== catalogRevision) return;
       searchGroups=groupSearchHits(result);
       searchCursor=result.cursor ?? null;
@@ -223,6 +224,9 @@
       {#if catalogError}
         <p class="error" role="alert">{catalogError} <button onclick={()=>load()}>Retry</button></p>
       {:else if page==='search'}
+        {#if busy && !searchGroups.products.length && !searchGroups.shops.length}
+          <ProductSkeleton count={8} />
+        {/if}
         {#if correctedQuery}
           <p role="status">Showing product results for <strong>{correctedQuery}</strong>.</p>
         {/if}
@@ -244,8 +248,10 @@
         {/if}
       {:else if pager.items.length}
         <ProductGrid items={pager.items}/>
+      {:else if pager.loading}
+        <ProductSkeleton count={8} />
       {:else}
-        <p class="inline-empty">{pager.loading ? 'Loading products…' : 'No matching products.'}</p>
+        <p class="inline-empty">No matching products.</p>
       {/if}
       {#if page!=='search'}<CursorMore cursor={pager.cursor} loading={pager.loading} error={pager.error} next={()=>pager.next()}/>{/if}
     </section>

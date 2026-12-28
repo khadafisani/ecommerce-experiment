@@ -20,7 +20,7 @@ Object.defineProperties(globalThis, {
   location: { value: new URL('https://market.example'), configurable: true },
 });
 
-const { api, appendSearchGroups, authenticate, groupSearchHits, guestCart, guestSession, initializeSession, isPublicMedia, localRedirect, logout, signedIn, trackingUrl, watchSessionIdentity } = await import('../src/api');
+const { api, appendSearchGroups, authenticate, cachedPublicApi, groupSearchHits, guestCart, guestSession, initializeSession, isPublicMedia, localRedirect, logout, productIdFromSlug, productSlug, searchHitPath, signedIn, trackingUrl, watchSessionIdentity } = await import('../src/api');
 const realFetch = globalThis.fetch;
 const expired = () => Response.json({ error: 'Session expired' }, { status: 401 });
 
@@ -35,6 +35,26 @@ test('redirects account flows to the market origin', () => {
   expect(localRedirect('/checkout?mode=guest', '/')).toBe('https://market.example/checkout?mode=guest');
   expect(localRedirect('https://example.org', '/merchant')).toBe('/merchant');
   expect(localRedirect('//example.org', '/merchant')).toBe('/merchant');
+});
+
+test('builds readable product URLs and accepts legacy numeric URLs', () => {
+  expect(productSlug('Café & Field Bag', 42)).toBe('cafe-field-bag-42');
+  expect(searchHitPath({ kind: 'product', id: 42, name: 'Café & Field Bag' })).toBe('/product/cafe-field-bag-42');
+  expect(searchHitPath({ kind: 'shop', id: 9, name: 'Field Shop' })).toBe('/shop/9');
+  expect(productIdFromSlug('cafe-field-bag-42')).toBe(42);
+  expect(productIdFromSlug('42')).toBe(42);
+  expect(Number.isNaN(productIdFromSlug('not-a-product'))).toBe(true);
+});
+
+test('reuses a short-lived cached public response', async () => {
+  let reads = 0;
+  globalThis.fetch = (async () => {
+    reads++;
+    return Response.json({ items: [{ id: 3 }] });
+  }) as typeof fetch;
+  expect(await cachedPublicApi('/search?q=bag')).toEqual({ items: [{ id: 3 }] });
+  expect(await cachedPublicApi('/search?q=bag')).toEqual({ items: [{ id: 3 }] });
+  expect(reads).toBe(1);
 });
 
 test('restricts customer attachment and tracking link destinations', () => {

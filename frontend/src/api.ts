@@ -47,7 +47,16 @@ export function appendSearchGroups(current: SearchGroups, incoming: SearchGroups
     shops: appendUniqueHits(current.shops, incoming.shops),
   };
 }
-export const searchHitPath = (hit: Pick<SearchHit,'kind'|'id'>) => '/' + hit.kind + '/' + hit.id;
+export function productSlug(name: string, id: number) {
+  const slug = name.normalize('NFKD').toLowerCase().replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'product';
+  return `${slug}-${id}`;
+}
+export function productIdFromSlug(value: string) {
+  if (/^[1-9]\d*$/.test(value)) return Number(value);
+  const match = /-([1-9]\d*)$/.exec(value);
+  return match ? Number(match[1]) : NaN;
+}
+export const searchHitPath = (hit: Pick<SearchHit,'kind'|'id'|'name'>) => hit.kind === 'product' ? '/product/' + productSlug(hit.name, hit.id) : '/shop/' + hit.id;
 export type ItemPick = { id: number; quantity: number };
 export const key = () => crypto.randomUUID();
 export const money = (n: number | string | null | undefined) => n == null ? '—' : new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', maximumFractionDigits: 0 }).format(Number(n));
@@ -194,6 +203,19 @@ async function request(path: string, method = 'GET', body?: unknown, retry = tru
 }
 export async function api<T = Row>(path: string, method = 'GET', body?: unknown, retry = true, signal?: AbortSignal): Promise<T> {
   return (await request(path, method, body, retry, false, signal)).json() as Promise<T>;
+}
+
+const publicCacheTtl = 45_000;
+export async function cachedPublicApi<T = Row>(path: string, signal?: AbortSignal): Promise<T> {
+  const cacheKey = 'tosca-public:' + path;
+  try {
+    const cached = JSON.parse(sessionStorage.getItem(cacheKey) ?? 'null') as { expires: number; value: T } | null;
+    if (cached && cached.expires > Date.now()) return cached.value;
+  } catch { /* Storage may be unavailable or contain malformed data. */ }
+  const value = await api<T>(path, 'GET', undefined, true, signal);
+  try { sessionStorage.setItem(cacheKey, JSON.stringify({ expires: Date.now() + publicCacheTtl, value })); }
+  catch { /* Keep the network response usable when storage is full or disabled. */ }
+  return value;
 }
 
 export async function authenticate(mode: 'login' | 'register' | 'guest', body?: Row, { importGuestCart = false } = {}) {

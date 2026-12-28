@@ -6,23 +6,22 @@
   import SearchKindBadge from './SearchKindBadge.svelte';
   let { items, showKinds = false, deferOffscreen = false }: { items: Row[]; showKinds?: boolean; deferOffscreen?: boolean } = $props();
 </script>
-<div class="product-grid" class:defer-offscreen={deferOffscreen}>
-  {#each items as product (searchHitPath({kind: product.kind ?? 'product', id: product.id}))}
-    {@const kind = product.kind === 'shop' ? 'shop' : 'product'}
-    <a class="product-card" href={searchHitPath({kind, id: product.id})}>
-      <div class="product-image" class:shop-result={kind === 'shop'}>
-        {#if kind === 'shop'}<Store size={42} aria-hidden="true"/>
+<div class={deferOffscreen ? 'product-grid defer-offscreen' : 'product-grid'}>
+  {#each items as product ((product.kind ?? 'product') + '-' + product.id)}
+    <a class="product-card" href={searchHitPath({kind: product.kind ?? 'product', id: product.id, name: product.name})}>
+      <div class={product.kind === 'shop' ? 'product-image shop-result' : 'product-image'}>
+        {#if product.kind === 'shop'}<Store size={42} aria-hidden="true"/>
         {:else if product.image}
           <ResponsiveImage src={product.image} alt={product.name}
             sizes="(max-width: 620px) calc(50vw - 17px), (max-width: 900px) calc(25vw - 16px), (max-width: 1320px) calc(25vw - 28px), 302px" />
         {:else}<ProductInitials name={product.name}/>{/if}
-        {#if showKinds}<SearchKindBadge {kind}/>{/if}
+        {#if showKinds}<SearchKindBadge kind={product.kind === 'shop' ? 'shop' : 'product'}/>{/if}
         <span class="product-arrow"><ArrowUpRight size={17}/></span>
       </div>
       <div class="product-info">
-        {#if kind === 'product'}<small><Store size={13}/> {product.shop}</small>{/if}
+        {#if product.kind !== 'shop'}<small><Store size={13}/> {product.shop}</small>{/if}
         <strong>{product.name}</strong>
-        {#if kind === 'product'}<b>{money(product.lowest_price)}</b>{/if}
+        {#if product.kind !== 'shop'}<b>{money(product.lowest_price)}</b>{/if}
       </div>
     </a>
   {/each}
