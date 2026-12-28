@@ -5,7 +5,7 @@ use axum::extract::{Query, State};
 use moka::future::Cache;
 use qdrant_client::{
     Qdrant,
-    qdrant::{GetPointsBuilder, PointId, ScoredPoint, ScrollPointsBuilder},
+    qdrant::{ScoredPoint, ScrollPointsBuilder},
 };
 use serde::Deserialize;
 use sqlx::{Connection, MySqlConnection, MySqlPool, QueryBuilder};
@@ -37,17 +37,16 @@ const LISTINGS: IndexDefinition = IndexDefinition {
         SELECT 'product',id FROM products WHERE TRUE
         ON DUPLICATE KEY UPDATE revision=revision+1,updated_at=CURRENT_TIMESTAMP(6)",
     select_jobs: "SELECT j.entity_id,j.revision,
-        CASE WHEN p.status='active' AND NOT s.suspended THEN JSON_OBJECT(
-            'id',p.id,'name',p.name,'image',p.image,'shop',s.name,
+        CASE WHEN p.id IS NOT NULL THEN JSON_OBJECT(
+            'id',p.id,'name',p.name,
             'shop_id',s.id,'category_id',p.category_id,
-            'category',c.name,'brand',b.name,
-            'lowest_price',(SELECT MIN(v.price) FROM variants v WHERE v.product_id=p.id AND v.enabled),
-            'stock_price',(SELECT MIN(v.price) FROM variants v WHERE v.product_id=p.id AND v.enabled AND v.stock>0)
+            'brand',b.name,
+            'is_available',JSON_EXTRACT(IF(p.status='active' AND NOT s.suspended,'true','false'),'$'),
+            'is_stock_available',JSON_EXTRACT(IF(EXISTS(SELECT 1 FROM variants v WHERE v.product_id=p.id AND v.enabled AND v.stock>0),'true','false'),'$')
         ) END AS document
         FROM search_sync_jobs j
         LEFT JOIN products p ON p.id=j.entity_id
         LEFT JOIN shops s ON s.id=p.shop_id
-        LEFT JOIN taxonomy c ON c.id=p.category_id
         LEFT JOIN taxonomy b ON b.id=p.brand_id
         WHERE j.entity_type='product' ORDER BY j.updated_at,j.entity_id LIMIT ?",
 };
@@ -180,57 +179,6 @@ fn ties_resolved(points: &[ScoredPoint]) -> bool {
     last.score < boundary.score
 }
 
-pub(crate) fn payload_object(
-    point_id: Option<PointId>,
-    payload: HashMap<String, qdrant_client::qdrant::Value>,
-) -> Option<Value> {
-    let numeric_id = qdrant_index::numeric_id(point_id);
-    let mut payload: serde_json::Map<String, Value> = payload
-        .into_iter()
-        .map(|(key, value)| (key, Value::from(value)))
-        .collect();
-    if !payload.contains_key("id") {
-        payload.insert("id".to_owned(), json!(numeric_id?));
-    }
-    Some(Value::Object(payload))
-}
-
-fn missing_shop_ids(payloads: &HashMap<i64, Value>) -> Vec<PointId> {
-    let mut ids: Vec<u64> = payloads
-        .values()
-        .filter(|payload| {
-            payload
-                .get("shop")
-                .and_then(Value::as_str)
-                .is_none_or(str::is_empty)
-        })
-        .filter_map(|payload| payload.get("shop_id")?.as_i64())
-        .filter_map(|id| u64::try_from(id).ok())
-        .collect();
-    ids.sort_unstable();
-    ids.dedup();
-    ids.into_iter().map(PointId::from).collect()
-}
-
-fn apply_shop_names(payloads: &mut HashMap<i64, Value>, shops: &HashMap<i64, String>) {
-    for payload in payloads.values_mut() {
-        if payload
-            .get("shop")
-            .and_then(Value::as_str)
-            .is_some_and(|shop| !shop.is_empty())
-        {
-            continue;
-        }
-        if let Some(name) = payload
-            .get("shop_id")
-            .and_then(Value::as_i64)
-            .and_then(|id| shops.get(&id))
-        {
-            payload["shop"] = json!(name);
-        }
-    }
-}
-
 struct ProductPage {
     items: Vec<Value>,
     next: Option<usize>,
@@ -268,7 +216,10 @@ pub async fn query(State(app): State<App>, Query(options): Query<SearchQuery>) -
         });
     }
     let (page, shop_ids) = tokio::join!(
-        tokio::time::timeout(Duration::from_secs(5), search.product_hits(q, cursor)),
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            search.product_hits(&app.db, q, cursor)
+        ),
         async {
             if cursor == 0 {
                 shop_suggestion_ids(search, &keywords::normalize(q)).await
@@ -409,6 +360,7 @@ impl Search {
             0,
             all_terms,
             false,
+            false,
         )
         .await?;
         Ok(hits
@@ -435,6 +387,7 @@ impl Search {
                         window,
                         0,
                         false,
+                        true,
                     )
                     .await?
                 }
@@ -448,6 +401,7 @@ impl Search {
                         0,
                         all_terms,
                         false,
+                        true,
                     )
                     .await?
                 }
@@ -494,7 +448,12 @@ impl Search {
         Ok(ids)
     }
 
-    async fn product_hits(&self, query: &str, offset: usize) -> anyhow::Result<ProductPage> {
+    async fn product_hits(
+        &self,
+        db: &MySqlPool,
+        query: &str,
+        offset: usize,
+    ) -> anyhow::Result<ProductPage> {
         if offset >= PRODUCT_RESULT_LIMIT {
             return Ok(ProductPage {
                 items: Vec::new(),
@@ -509,55 +468,35 @@ impl Search {
             });
         }
         let ids = self.ranked_product_ids(&normalized).await?;
-        let next = page_cursor(offset, ids.len());
-        let page_ids: Vec<i64> = ids
-            .into_iter()
-            .skip(offset)
-            .take(PRODUCT_PAGE_SIZE)
-            .collect();
-        let point_ids: Vec<PointId> = page_ids
-            .iter()
-            .filter_map(|id| u64::try_from(*id).ok().map(PointId::from))
-            .collect();
-        if point_ids.is_empty() {
+        if ids.is_empty() {
             return Ok(ProductPage {
                 items: Vec::new(),
-                next,
+                next: None,
             });
         }
-        let points = self
-            .qdrant
-            .get_points(GetPointsBuilder::new(self.products.clone(), point_ids).with_payload(true))
-            .await?
-            .result;
-        let mut payloads: HashMap<i64, Value> = points
+        let encoded_ids = json!(ids).to_string();
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT JSON_OBJECT('id',p.id,'name',p.name,'image',p.image,'shop_id',s.id,'shop',s.name,
+                'category',c.name,'lowest_price',(SELECT MIN(v.price) FROM variants v WHERE v.product_id=p.id AND v.enabled),
+                'is_available',TRUE,'is_stock_available',EXISTS(SELECT 1 FROM variants v WHERE v.product_id=p.id AND v.enabled AND v.stock>0))
+             FROM JSON_TABLE(?, '$[*]' COLUMNS(id BIGINT PATH '$',rank FOR ORDINALITY)) hits
+             JOIN products p ON p.id=hits.id JOIN shops s ON s.id=p.shop_id
+             LEFT JOIN taxonomy c ON c.id=p.category_id
+             WHERE p.status='active' AND NOT s.suspended ORDER BY hits.rank",
+        )
+        .bind(encoded_ids)
+        .fetch_all(db)
+        .await?;
+        let mut items: Vec<Value> = rows
             .into_iter()
-            .filter_map(|point| {
-                let id = qdrant_index::numeric_id(point.id.clone())?;
-                Some((id, payload_object(point.id, point.payload)?))
-            })
-            .collect();
-        let shop_ids = missing_shop_ids(&payloads);
-        if !shop_ids.is_empty() {
-            let shop_points = self
-                .qdrant
-                .get_points(GetPointsBuilder::new(self.shops.clone(), shop_ids).with_payload(true))
-                .await?
-                .result;
-            let shop_names: HashMap<i64, String> = shop_points
-                .into_iter()
-                .filter_map(|point| {
-                    let id = qdrant_index::numeric_id(point.id.clone())?;
-                    let payload = payload_object(point.id, point.payload)?;
-                    Some((id, payload.get("name")?.as_str()?.to_owned()))
-                })
-                .collect();
-            apply_shop_names(&mut payloads, &shop_names);
-        }
-        let items = page_ids
-            .iter()
-            .filter_map(|id| payloads.remove(id))
-            .collect();
+            .map(|row| serde_json::from_str(&row))
+            .collect::<std::result::Result<_, _>>()?;
+        let next = page_cursor(offset, items.len());
+        let items = if offset < items.len() {
+            items.drain(offset..).take(PRODUCT_PAGE_SIZE).collect()
+        } else {
+            Vec::new()
+        };
         Ok(ProductPage { items, next })
     }
 
@@ -644,13 +583,7 @@ async fn ensure_indexes(search: &Search, conn: &mut MySqlConnection) -> anyhow::
             &["name"]
         };
         let integer_fields: &[&str] = if product {
-            &[
-                "id",
-                "category_id",
-                "shop_id",
-                "lowest_price",
-                "stock_price",
-            ]
+            &["id", "category_id", "shop_id"]
         } else {
             &["id"]
         };
@@ -661,6 +594,11 @@ async fn ensure_indexes(search: &Search, conn: &mut MySqlConnection) -> anyhow::
             product,
             text_fields,
             integer_fields,
+            if product {
+                &["is_available", "is_stock_available"]
+            } else {
+                &[]
+            },
         )
         .await?;
     }
@@ -695,13 +633,18 @@ async fn publish_batch(
         if let Some(document) = &job.document {
             let mut document: Value = serde_json::from_str(document)?;
             if product {
-                let fields: Vec<_> = ["name", "brand", "category"]
+                let fields: Vec<_> = ["name", "brand"]
                     .into_iter()
                     .filter_map(|key| document[key].as_str())
                     .map(keywords::normalize)
                     .collect();
                 document[qdrant_index::TEXT] = json!(fields.join(" "));
-                active.push(job.entity_id);
+                if let Some(payload) = document.as_object_mut() {
+                    payload.remove("brand");
+                }
+                if document["is_available"].as_bool() == Some(true) {
+                    active.push(job.entity_id);
+                }
             } else {
                 shop_documents.push(document.clone());
             }
@@ -809,6 +752,17 @@ pub async fn prepare(app: &App) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub async fn initialize(app: &App) -> anyhow::Result<()> {
+    let mut conn = MySqlConnection::connect_with(&app.db.connect_options()).await?;
+    if try_lock(&mut conn).await? {
+        ensure_indexes(&app.search, &mut conn).await?;
+    } else {
+        tracing::info!("search initialization is already running; continuing startup");
+    }
+    conn.close().await?;
+    Ok(())
+}
+
 async fn session(app: &App) -> anyhow::Result<()> {
     let mut conn = MySqlConnection::connect_with(&app.db.connect_options()).await?;
     if !try_lock(&mut conn).await? {
@@ -872,6 +826,7 @@ pub(super) async fn sync_bulk(db: &MySqlPool, search: &Search) -> anyhow::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use qdrant_client::qdrant::PointId;
 
     fn scored(id: u64, score: f32) -> ScoredPoint {
         ScoredPoint {
@@ -924,26 +879,5 @@ mod tests {
         let mut unresolved: Vec<_> = (0..400).map(|id| scored(id, 2.0)).collect();
         sort_ranked(&mut unresolved);
         assert!(!ties_resolved(&unresolved));
-    }
-
-    #[test]
-    fn fills_missing_shop_names_from_the_shop_projection() {
-        let mut payloads = HashMap::from([
-            (1, json!({"id": 1, "shop_id": 1, "shop": "Existing Shop"})),
-            (2, json!({"id": 2, "shop_id": 2})),
-            (3, json!({"id": 3, "shop_id": 3, "shop": ""})),
-        ]);
-        assert_eq!(
-            missing_shop_ids(&payloads),
-            vec![PointId::from(2u64), PointId::from(3u64)]
-        );
-        let shops = HashMap::from([
-            (2, "Open Food Facts Benchmark".to_owned()),
-            (3, "Third Shop".to_owned()),
-        ]);
-        apply_shop_names(&mut payloads, &shops);
-        assert_eq!(payloads[&1]["shop"], "Existing Shop");
-        assert_eq!(payloads[&2]["shop"], "Open Food Facts Benchmark");
-        assert_eq!(payloads[&3]["shop"], "Third Shop");
     }
 }

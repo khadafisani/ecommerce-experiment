@@ -10,7 +10,7 @@ use std::{net::SocketAddr, time::Duration};
 use tokio::sync::Semaphore;
 
 static UPLOADS: Semaphore = Semaphore::const_new(4);
-const CARD_SELECT: &str = "SELECT JSON_OBJECT('id',p.id,'name',p.name,'image',p.image,'shop_id',s.id,'shop',s.name,'category',c.name,'lowest_price',(SELECT MIN(v.price) FROM variants v WHERE v.product_id=p.id AND v.enabled))";
+const CARD_SELECT: &str = "SELECT JSON_OBJECT('id',p.id,'name',p.name,'image',p.image,'shop_id',s.id,'shop',s.name,'category',c.name,'lowest_price',(SELECT MIN(v.price) FROM variants v WHERE v.product_id=p.id AND v.enabled),'is_available',TRUE,'is_stock_available',EXISTS(SELECT 1 FROM variants v WHERE v.product_id=p.id AND v.enabled AND v.stock>0))";
 const VISIBLE_CATALOG: &str =
     " LEFT JOIN taxonomy c ON c.id=p.category_id WHERE p.status='active' AND NOT s.suspended";
 pub fn routes() -> Router<App> {
@@ -104,7 +104,10 @@ async fn qdrant_broad_category_page(
         Condition, Direction, Filter, OrderByBuilder, Range, ScrollPointsBuilder,
     };
 
-    let mut conditions = vec![Condition::matches("category_id", category_ids.to_vec())];
+    let mut conditions = vec![
+        Condition::matches("category_id", category_ids.to_vec()),
+        Condition::matches("is_available", true),
+    ];
     if let Some(shop_id) = shop {
         conditions.push(Condition::matches("shop_id", shop_id));
     }
@@ -135,12 +138,30 @@ async fn qdrant_broad_category_page(
         .await
         .map_err(Error::internal)?
         .result;
-    Ok(page(
-        points
-            .into_iter()
-            .filter_map(|point| crate::search::payload_object(point.id, point.payload))
-            .collect(),
-    ))
+    let ids: Vec<i64> = points
+        .into_iter()
+        .filter_map(|point| crate::search::qdrant_index::numeric_id(point.id))
+        .collect();
+    Ok(page(cards_by_ids(&app.db, &ids).await?))
+}
+
+async fn cards_by_ids(db: &MySqlPool, ids: &[i64]) -> Result<Vec<Value>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT JSON_OBJECT('id',p.id,'name',p.name,'image',p.image,'shop_id',s.id,'shop',s.name,
+            'category',c.name,'lowest_price',(SELECT MIN(v.price) FROM variants v WHERE v.product_id=p.id AND v.enabled),
+            'is_available',TRUE,'is_stock_available',EXISTS(SELECT 1 FROM variants v WHERE v.product_id=p.id AND v.enabled AND v.stock>0))
+         FROM JSON_TABLE(?, '$[*]' COLUMNS(id BIGINT PATH '$',rank FOR ORDINALITY)) hits
+         JOIN products p ON p.id=hits.id JOIN shops s ON s.id=p.shop_id
+         LEFT JOIN taxonomy c ON c.id=p.category_id
+         WHERE p.status='active' AND NOT s.suspended ORDER BY hits.rank",
+    )
+    .bind(json!(ids).to_string())
+    .fetch_all(db)
+    .await?;
+    decode_rows(rows)
 }
 // Aggregate IDs avoid a taxonomy lookup on every storefront page.
 fn broad_category_aliases(category: &str) -> Option<&'static [i64]> {
@@ -193,7 +214,8 @@ pub async fn explore_tail(
     // A shop-first or buffered join materializes and sorts the catalog before LIMIT.
     const IN_STOCK_CARD: &str = "SELECT JSON_OBJECT('id',p.id,'name',p.name,'image',p.image,
         'shop_id',s.id,'shop',s.name,'category',c.name,
-        'lowest_price',(SELECT MIN(v.price) FROM variants v WHERE v.product_id=p.id AND v.enabled AND v.stock>0))";
+        'lowest_price',(SELECT MIN(v.price) FROM variants v WHERE v.product_id=p.id AND v.enabled AND v.stock>0),
+        'is_available',TRUE,'is_stock_available',TRUE)";
     let mut query = ordered_cards("status", IN_STOCK_CARD);
     query.push(" AND EXISTS (SELECT 1 FROM variants v WHERE v.product_id=p.id AND v.enabled AND v.stock>0)");
     if let Some(before) = before {
@@ -221,7 +243,8 @@ pub async fn reviews(app: &App, id: i64) -> Result<Vec<Value>> {
 async fn product(State(app): State<App>, Path(id): Path<i64>, headers: HeaderMap) -> Result {
     let (raw, category_id): (String, Option<i64>) = sqlx::query_as(
         "SELECT JSON_OBJECT('id',p.id,'name',p.name,'description',p.description,'image',p.image,
-            'shop',s.name,'shop_id',s.id,'brand',b.name,'category',c.name),p.category_id
+            'shop',s.name,'shop_id',s.id,'brand',b.name,'category',c.name,'is_available',TRUE,
+            'is_stock_available',EXISTS(SELECT 1 FROM variants v WHERE v.product_id=p.id AND v.enabled AND v.stock>0)),p.category_id
          FROM products p JOIN shops s ON s.id=p.shop_id
          LEFT JOIN taxonomy b ON b.id=p.brand_id LEFT JOIN taxonomy c ON c.id=p.category_id
          WHERE p.id=? AND p.status='active' AND NOT s.suspended",

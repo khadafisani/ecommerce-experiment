@@ -443,11 +443,17 @@ async fn main() -> anyhow::Result<()> {
     if setting("DEMO_CATALOG", "false") == "true" {
         catalog::seed(&app).await?;
     }
-    search::prepare(&app).await?;
+    search::initialize(&app).await?;
     tokio::fs::create_dir_all(uploads::PUBLIC_DIR).await?;
     tokio::fs::create_dir_all(uploads::PRIVATE_DIR).await?;
     tokio::spawn(search::index_worker(app.clone()));
     tokio::spawn(search::cleanup_worker(app.clone()));
+    let prepare_app = app.clone();
+    tokio::spawn(async move {
+        if let Err(error) = search::prepare(&prepare_app).await {
+            tracing::error!(%error, "background search preparation failed; workers will retry queued updates");
+        }
+    });
     tokio::spawn(commerce::expire_unpaid_checkouts(app.clone()));
     tokio::spawn(auth::prune_expired_challenges(app.db.clone()));
     if embedder.enabled() {

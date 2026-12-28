@@ -34,6 +34,7 @@ async fn ensure(conn: &mut MySqlConnection, search: &Search) -> anyhow::Result<(
         true,
         &[qdrant_index::TEXT],
         &[],
+        &[],
     )
     .await?;
     keywords::ensure_index(conn, search).await
@@ -731,14 +732,13 @@ struct Document {
     id: String,
     phrase: String,
     brand: String,
-    category: String,
     active: bool,
     options: Option<sqlx::types::Json<Vec<String>>>,
 }
 
 async fn publish(conn: &mut MySqlConnection, search: &Search) -> anyhow::Result<bool> {
     let rows: Vec<Document> = sqlx::query_as(
-        "SELECT c.id,k.phrase,c.brand,c.category,
+        "SELECT c.id,k.phrase,c.brand,
            EXISTS(SELECT 1 FROM search_catalog_sources s WHERE s.canonical_id=c.id AND s.variant_id=0) active,
            (SELECT JSON_ARRAYAGG(DISTINCT opt.phrase ORDER BY opt.phrase LIMIT 48)
             FROM search_catalog_sources s JOIN search_keyword_terms opt ON opt.id=s.keyword_id
@@ -763,14 +763,13 @@ async fn publish(conn: &mut MySqlConnection, search: &Search) -> anyhow::Result<
                 .map(|v| v.0.as_slice())
                 .unwrap_or_default();
             let searchable = keywords::normalize(&format!(
-                "{} {} {} {}",
+                "{} {} {}",
                 row.phrase,
                 row.brand,
-                row.category,
-                options.join(" "),
+                options.join(" ")
             ));
             let payload = json!({
-                "id":row.id,"name":row.phrase,"brand":row.brand,"category":row.category,
+                "id":row.id,"name":row.phrase,"brand":row.brand,
                 "options":options,(qdrant_index::TEXT):searchable,
             });
             documents.push(qdrant_index::point(id, payload)?);

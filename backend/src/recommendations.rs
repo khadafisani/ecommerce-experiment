@@ -13,9 +13,9 @@ use axum::{
 };
 use jsonwebtoken::{DecodingKey, EncodingKey, Header, Validation};
 use qdrant_client::qdrant::{
-    Condition, Direction, Filter, GetPointsBuilder, OrderByBuilder, PointId, Query,
-    QueryBatchPointsBuilder, QueryPointsBuilder, Range, RecommendInput, RecommendStrategy,
-    ScrollPointsBuilder, VectorInput, vector_output,
+    Condition, Filter, GetPointsBuilder, PointId, Query, QueryBatchPointsBuilder,
+    QueryPointsBuilder, RecommendInput, RecommendStrategy, ScrollPointsBuilder, VectorInput,
+    vector_output,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::QueryBuilder;
@@ -592,14 +592,10 @@ pub(super) async fn recent_purchases(app: &App, user: Option<&User>) -> Result<V
 }
 
 fn product_filter(filters: &Filters, excluded: &[i64]) -> Filter {
-    let mut must = vec![Condition::range(
-        "stock_price",
-        Range {
-            gte: Some(filters.min_price.unwrap_or(0) as f64),
-            lte: filters.max_price.map(|price| price as f64),
-            ..Default::default()
-        },
-    )];
+    let mut must = vec![
+        Condition::matches("is_available", true),
+        Condition::matches("is_stock_available", true),
+    ];
     for (field, id) in [
         ("category_id", filters.category_id),
         ("shop_id", filters.shop_id),
@@ -644,19 +640,13 @@ async fn ordered_candidates(
     excluded: &[i64],
     limit: usize,
 ) -> anyhow::Result<Vec<i64>> {
-    let order = match filters.sort {
-        Sort::PriceAsc => OrderByBuilder::new("stock_price").direction(Direction::Asc as i32),
-        Sort::PriceDesc => OrderByBuilder::new("stock_price").direction(Direction::Desc as i32),
-        _ => OrderByBuilder::new("id").direction(Direction::Desc as i32),
-    };
-    qdrant_ids(
-        app,
-        QueryPointsBuilder::new(&app.search.products)
-            .query(Query::new_order_by(order))
-            .filter(product_filter(filters, excluded))
-            .limit(limit as u64),
-    )
-    .await
+    let cards = live_cards(&app.db, filters, None, excluded, limit)
+        .await
+        .map_err(|error| anyhow::anyhow!(error.1))?;
+    Ok(cards
+        .into_iter()
+        .filter_map(|card| card["id"].as_i64())
+        .collect())
 }
 
 async fn examples(
@@ -996,7 +986,7 @@ async fn live_cards(
     let mut query = if by_price {
         QueryBuilder::<MySql>::new(
             "SELECT JSON_OBJECT('id',p.id,'name',p.name,'image',p.image,'shop_id',s.id,'shop',s.name,
-             'category',c.name,'lowest_price',MIN(v.price)) FROM products p
+             'category',c.name,'lowest_price',MIN(v.price),'is_available',TRUE,'is_stock_available',TRUE) FROM products p
              JOIN shops s ON s.id=p.shop_id LEFT JOIN taxonomy c ON c.id=p.category_id
              JOIN variants v ON v.product_id=p.id AND v.enabled AND v.stock>0
              WHERE p.status='active' AND NOT s.suspended",
@@ -1010,7 +1000,8 @@ async fn live_cards(
         };
         crate::catalog::ordered_cards(index, format!(
             "SELECT JSON_OBJECT('id',p.id,'name',p.name,'image',p.image,'shop_id',s.id,'shop',s.name,
-             'category',c.name,'lowest_price',{STOCK_PRICE})"
+             'category',c.name,'lowest_price',{STOCK_PRICE},'is_available',TRUE,
+             'is_stock_available',EXISTS(SELECT 1 FROM variants av WHERE av.product_id=p.id AND av.enabled AND av.stock>0))"
         ))
     };
     for (value, clause) in [

@@ -52,7 +52,10 @@ pub(super) async fn has_listing_text(client: &Qdrant, collection: &str) -> anyho
         .await?
         .result
         .with_context(|| format!("Qdrant collection information missing for {collection}"))?;
-    Ok(info.payload_schema.contains_key(TEXT))
+    Ok(info.payload_schema.contains_key(TEXT)
+        && ["is_available", "is_stock_available"]
+            .iter()
+            .all(|field| info.payload_schema.contains_key(*field)))
 }
 
 pub(super) async fn ensure(
@@ -62,6 +65,7 @@ pub(super) async fn ensure(
     vectors: bool,
     text_fields: &[&str],
     integer_fields: &[&str],
+    boolean_fields: &[&str],
 ) -> anyhow::Result<()> {
     if !exists {
         let mut request = CreateCollectionBuilder::new(collection);
@@ -109,6 +113,18 @@ pub(super) async fn ensure(
             ensure_embedding_storage(client, collection, &info).await?;
         }
     }
+    for field in ["shop", "category", "lowest_price", "stock_price"] {
+        if info.payload_schema.contains_key(field) {
+            client
+                .delete_field_index(
+                    qdrant_client::qdrant::DeleteFieldIndexCollectionBuilder::new(
+                        collection, field,
+                    )
+                    .wait(true),
+                )
+                .await?;
+        }
+    }
     for &field in text_fields {
         if info.payload_schema.get(field).is_some_and(|field| field.params.as_ref()
             .and_then(|params| params.index_params.as_ref())
@@ -131,6 +147,13 @@ pub(super) async fn ensure(
         if !info.payload_schema.contains_key(field) {
             let request =
                 CreateFieldIndexCollectionBuilder::new(collection, field, FieldType::Integer);
+            create_field_index(client, request, collection, field).await?;
+        }
+    }
+    for &field in boolean_fields {
+        if !info.payload_schema.contains_key(field) {
+            let request =
+                CreateFieldIndexCollectionBuilder::new(collection, field, FieldType::Bool);
             create_field_index(client, request, collection, field).await?;
         }
     }
@@ -395,6 +418,7 @@ pub(super) async fn lexical(
     offset: usize,
     all_terms: bool,
     payload: bool,
+    available_only: bool,
 ) -> anyhow::Result<Vec<ScoredPoint>> {
     if query.is_empty() {
         return Ok(Vec::new());
@@ -406,8 +430,15 @@ pub(super) async fn lexical(
         .limit(limit as u64)
         .offset(offset as u64)
         .with_payload(payload);
+    let mut conditions = Vec::new();
     if all_terms {
-        request = request.filter(Filter::must([Condition::matches_text(field, query)]));
+        conditions.push(Condition::matches_text(field, query));
+    }
+    if available_only {
+        conditions.push(Condition::matches("is_available", true));
+    }
+    if !conditions.is_empty() {
+        request = request.filter(Filter::must(conditions));
     }
     Ok(client.query(request).await?.result)
 }
@@ -420,14 +451,17 @@ pub(super) async fn hybrid(
     limit: usize,
     offset: usize,
     payload: bool,
+    available_only: bool,
 ) -> anyhow::Result<Vec<ScoredPoint>> {
     let prefetch_limit = (offset + limit).max(32) as u64;
-    let request = QueryPointsBuilder::new(collection)
+    let available = Filter::must([Condition::matches("is_available", true)]);
+    let mut request = QueryPointsBuilder::new(collection)
         .prefetch(vec![
             PrefetchQueryBuilder::default()
                 .query(text_query(query))
                 .using(TEXT)
                 .limit(prefetch_limit)
+                .filter(available.clone())
                 .build(),
             PrefetchQueryBuilder::default()
                 .query(Query::new_nearest(vector))
@@ -435,11 +469,15 @@ pub(super) async fn hybrid(
                 .params(rescore_params())
                 .score_threshold(0.80_f32)
                 .limit(prefetch_limit)
+                .filter(available.clone())
                 .build(),
         ])
         .query(Query::new_fusion(Fusion::Rrf))
         .with_payload(payload)
         .limit(limit as u64)
         .offset(offset as u64);
+    if available_only {
+        request = request.filter(available);
+    }
     Ok(client.query(request).await?.result)
 }
