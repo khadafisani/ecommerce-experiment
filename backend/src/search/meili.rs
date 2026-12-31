@@ -8,6 +8,7 @@ use crate::{Value, json, setting};
 
 #[derive(Clone)]
 pub(super) struct Meili {
+    enabled: bool,
     client: Client,
     base: Url,
     key: Option<String>,
@@ -41,19 +42,33 @@ struct Hits<T> {
 }
 
 #[derive(Deserialize)]
-struct Documents {
-    results: Vec<VectorDocument>,
+struct DocumentIds {
+    results: Vec<DocumentId>,
 }
 
 #[derive(Deserialize)]
-struct VectorDocument {
+struct DocumentId {
     id: String,
-    #[serde(default)]
-    _vectors: Value,
 }
 
 impl Meili {
     pub(super) fn new() -> anyhow::Result<Self> {
+        let enabled = std::env::var("MEILI_ENABLE")
+            .ok()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| setting("MEILI_ENABLED", "true"))
+            .parse::<bool>()
+            .map_err(|_| {
+                anyhow::anyhow!("MEILI_ENABLE (or MEILI_ENABLED) must be true or false")
+            })?;
+        if !enabled {
+            return Ok(Self {
+                enabled,
+                client: Client::new(),
+                base: Url::parse("http://127.0.0.1:7700/")?,
+                key: None,
+            });
+        }
         let base = setting("MEILI_URL", "http://127.0.0.1:7700");
         let base =
             Url::parse(&format!("{}/", base.trim_end_matches('/'))).context("invalid MEILI_URL")?;
@@ -64,6 +79,7 @@ impl Meili {
             "MEILI_URL must be an HTTP base URL"
         );
         Ok(Self {
+            enabled,
             client: Client::builder()
                 .connect_timeout(Duration::from_secs(2))
                 .timeout(Duration::from_secs(10))
@@ -73,6 +89,10 @@ impl Meili {
                 .ok()
                 .filter(|key| !key.is_empty()),
         })
+    }
+
+    pub(super) fn enabled(&self) -> bool {
+        self.enabled
     }
 
     async fn request(
@@ -99,6 +119,9 @@ impl Meili {
         index: &str,
         desired: &Value,
     ) -> anyhow::Result<bool> {
+        if !self.enabled {
+            return Ok(false);
+        }
         Ok(self
             .index_settings(index)
             .await?
@@ -106,6 +129,9 @@ impl Meili {
     }
 
     pub(super) async fn index_settings(&self, index: &str) -> anyhow::Result<Option<Value>> {
+        if !self.enabled {
+            return Ok(None);
+        }
         let response = self
             .request(Method::GET, &format!("indexes/{index}/settings"), None)
             .await?;
@@ -115,41 +141,45 @@ impl Meili {
         Ok(Some(checked(response).await?.json().await?))
     }
 
-    pub(super) async fn prepare_user_vectors_page(
-        &self,
-        index: &str,
-        embedder: &str,
-        offset: usize,
-    ) -> anyhow::Result<Option<usize>> {
+    pub(super) async fn remove_vectors(&self, index: &str) -> anyhow::Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
         const PAGE_SIZE: usize = 512;
-        let path = format!(
-            "indexes/{index}/documents?fields=id&retrieveVectors=true&offset={offset}&limit={PAGE_SIZE}"
-        );
-        let response = self.request(Method::GET, &path, None).await?;
-        let page: Documents = checked(response).await?.json().await?;
-        let count = page.results.len();
-        // Existing documents must explicitly opt out before registering a user-provided embedder.
-        let updates: Vec<_> = page
-            .results
-            .into_iter()
-            .filter(|doc| doc._vectors.get(embedder).is_none())
-            .map(|mut doc| {
-                doc._vectors[embedder] = Value::Null;
-                json!({"id":doc.id,"_vectors":doc._vectors})
-            })
-            .collect();
-        if !updates.is_empty() {
+        let mut offset = 0;
+        loop {
+            let path =
+                format!("indexes/{index}/documents?fields=id&offset={offset}&limit={PAGE_SIZE}");
+            let response = self.request(Method::GET, &path, None).await?;
+            let page: DocumentIds = checked(response).await?.json().await?;
+            let count = page.results.len();
+            if count == 0 {
+                return Ok(());
+            }
+            // Meilisearch requires _vectors to remain an object. An empty map
+            // clears legacy dense vectors without configuring an embedder.
+            let updates: Vec<_> = page
+                .results
+                .into_iter()
+                .map(|doc| json!({"id":doc.id,"_vectors":{}}))
+                .collect();
             self.write(
                 Method::PUT,
                 &format!("indexes/{index}/documents"),
                 &Value::Array(updates),
             )
             .await?;
+            if count < PAGE_SIZE {
+                return Ok(());
+            }
+            offset += count;
         }
-        Ok((count == PAGE_SIZE).then_some(offset + count))
     }
 
     pub(super) async fn configure(&self, index: &str, settings: &Value) -> anyhow::Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
         self.write(
             Method::PATCH,
             &format!("indexes/{index}/settings"),
@@ -164,6 +194,9 @@ impl Meili {
         documents: Vec<Value>,
         removed: Vec<Value>,
     ) -> anyhow::Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
         if !documents.is_empty() {
             self.write(
                 Method::POST,
@@ -188,6 +221,9 @@ impl Meili {
         index: &str,
         query: Value,
     ) -> anyhow::Result<Vec<T>> {
+        if !self.enabled {
+            return Ok(Vec::new());
+        }
         let response = self
             .request(
                 Method::POST,

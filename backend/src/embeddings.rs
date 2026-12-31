@@ -1,26 +1,28 @@
-use std::{str::FromStr, sync::Arc, time::Duration};
+use std::{collections::HashSet, str::FromStr, sync::Arc, time::Duration};
 
 use anyhow::Context;
+use qdrant_client::{
+    Qdrant,
+    qdrant::{GetPointsBuilder, PointId},
+};
 use serde_json::json;
-use qdrant_client::Qdrant;
 use sqlx::{Connection, MySql, MySqlConnection, MySqlPool, QueryBuilder};
 use tokio::sync::{Mutex, OnceCell};
 
 use crate::search::qdrant_index;
 
-mod granite;
+mod harrier;
 pub(crate) mod storage;
 
-pub const MODEL: &str = "granite_embedding_97m_r2_384_v1";
-pub const DIMENSIONS: usize = 384;
-pub(crate) const LEGACY_MODEL: &str = "e5_small_v1";
-const PREVIOUS_MODELS: &[&str] = &[LEGACY_MODEL, "embeddinggemma2_512_v1"];
+pub const MODEL: &str = "harrier_oss_v1_270m_640_v1";
+pub const DIMENSIONS: usize = 640;
 const QUERY_EMBEDDING_BUDGET: Duration = Duration::from_secs(1);
-const BATCH_SIZE: usize = 32;
+// Harrier packs every passage into one shared 4,096-token context.
+// Sixteen passages at the 256-token cap fit without overflowing it.
+const BATCH_SIZE: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Device {
-    Cpu,
     Vulkan,
 }
 
@@ -29,15 +31,14 @@ impl FromStr for Device {
 
     fn from_str(value: &str) -> anyhow::Result<Self> {
         match value {
-            "cpu" => Ok(Self::Cpu),
             "vulkan" => Ok(Self::Vulkan),
-            _ => anyhow::bail!("EMBEDDINGS_DEVICE must be cpu or vulkan"),
+            _ => anyhow::bail!("EMBEDDINGS_DEVICE must be vulkan for Harrier"),
         }
     }
 }
 
 struct LoadedModel {
-    session: Arc<Mutex<granite::Engine>>,
+    session: Arc<Mutex<harrier::Engine>>,
 }
 
 #[derive(Clone)]
@@ -56,9 +57,8 @@ impl Embedder {
         let Some(cell) = &self.0 else { return Ok(()) };
         cell.get_or_try_init(|| async {
             tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-                let mut model = granite::Engine::load(device)?;
-                // The first Vulkan encode can compile shaders. Warm it outside the query timeout.
-                model.embed(&["query: product".to_owned()])?;
+                let mut model = harrier::Engine::load(device)?;
+                model.embed(&["product search warmup".to_owned()])?;
                 tracing::info!(model = MODEL, ?device, "local text embedder ready");
                 Ok(LoadedModel {
                     session: Arc::new(Mutex::new(model)),
@@ -117,7 +117,7 @@ impl Embedder {
 }
 
 fn embed_passages(
-    model: &mut granite::Engine,
+    model: &mut harrier::Engine,
     passages: Vec<String>,
 ) -> anyhow::Result<Vec<Vec<f32>>> {
     let inputs: Vec<_> = passages
@@ -207,27 +207,6 @@ async fn publish(
     .fetch_all(&mut connection)
     .await?;
     if jobs.is_empty() {
-        // Promote a small batch of active rows from previous models when the live queue is drained.
-        for previous in PREVIOUS_MODELS {
-            let ids: Vec<i64> = sqlx::query_scalar(
-                "SELECT candidates.product_id FROM (
-                     SELECT product_id FROM product_embeddings FORCE INDEX (product_embedding_model)
-                     WHERE model=? ORDER BY product_id LIMIT 128
-                 ) candidates
-                 STRAIGHT_JOIN products p ON p.id=candidates.product_id
-                 STRAIGHT_JOIN shops s ON s.id=p.shop_id
-                 WHERE p.status='active' AND NOT s.suspended
-                 ORDER BY candidates.product_id",
-            )
-            .bind(previous)
-            .fetch_all(&mut connection)
-            .await?;
-            if ids.is_empty() {
-                continue;
-            }
-            enqueue(&mut connection, &ids).await?;
-            return Ok(true);
-        }
         return Ok(false);
     }
 
@@ -249,8 +228,9 @@ async fn publish(
             let count = passages.len();
             let mut session = Arc::clone(&model.session).lock_owned().await;
             let vectors =
-                tokio::task::spawn_blocking(move || embed_passages(&mut session, passages)).await??;
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                tokio::task::spawn_blocking(move || embed_passages(&mut session, passages))
+                    .await??;
+            tokio::time::sleep(Duration::from_millis(5)).await;
             anyhow::ensure!(vectors.len() == count, "Embedding batch size mismatch");
             vectors.into_iter()
         };
@@ -280,7 +260,7 @@ async fn publish(
     }
 
     if !points.is_empty() {
-        qdrant_index::update_vectors(qdrant, collection, points).await?;
+        publish_vectors(&mut connection, qdrant, collection, points).await?;
     }
     if !completed.is_empty() {
         let pairs = serde_json::to_string(
@@ -305,7 +285,9 @@ async fn publish(
         let mut update = QueryBuilder::<MySql>::new(
             "UPDATE product_embeddings SET next_attempt_at=NULL WHERE model=",
         );
-        update.push_bind(MODEL).push(" AND next_attempt_at IS NOT NULL AND product_id IN (");
+        update
+            .push_bind(MODEL)
+            .push(" AND next_attempt_at IS NOT NULL AND product_id IN (");
         let mut ids = update.separated(",");
         for id in &cleared {
             ids.push_bind(*id);
@@ -328,6 +310,74 @@ async fn publish(
     connection.close().await?;
     Ok(true)
 }
+
+async fn publish_vectors(
+    connection: &mut MySqlConnection,
+    qdrant: &Qdrant,
+    collection: &str,
+    points: Vec<qdrant_client::qdrant::PointVectors>,
+) -> anyhow::Result<()> {
+    match qdrant_index::update_vectors(qdrant, collection, points.clone()).await {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let ids: Vec<PointId> = points.iter().filter_map(|point| point.id.clone()).collect();
+            let existing: HashSet<PointId> = qdrant
+                .get_points(GetPointsBuilder::new(collection, ids).with_vectors(false))
+                .await?
+                .result
+                .into_iter()
+                .filter_map(|point| point.id)
+                .collect();
+            let missing: Vec<i64> = points
+                .iter()
+                .filter(|point| point.id.as_ref().is_some_and(|id| !existing.contains(id)))
+                .filter_map(|point| qdrant_index::numeric_id(point.id.clone()))
+                .collect();
+            if missing.is_empty() {
+                return Err(error);
+            }
+
+            tracing::warn!(
+                collection,
+                ?missing,
+                "embedding point missing; requeuing catalog sync"
+            );
+            let mut requeue = QueryBuilder::<MySql>::new(
+                "INSERT INTO search_sync_jobs(entity_type,entity_id) VALUES ",
+            );
+            for (index, id) in missing.iter().enumerate() {
+                if index > 0 {
+                    requeue.push(",");
+                }
+                requeue.push("('product',").push_bind(*id).push(")");
+            }
+            requeue.push(
+                " ON DUPLICATE KEY UPDATE revision=revision+1,updated_at=CURRENT_TIMESTAMP(6)",
+            );
+            requeue.build().execute(&mut *connection).await?;
+
+            let mut clear = QueryBuilder::<MySql>::new(
+                "UPDATE product_embeddings SET next_attempt_at=NULL WHERE model=",
+            );
+            clear.push_bind(MODEL).push(" AND product_id IN (");
+            let mut ids = clear.separated(",");
+            for id in &missing {
+                ids.push_bind(*id);
+            }
+            ids.push_unseparated(")");
+            clear.build().execute(&mut *connection).await?;
+
+            let existing_points: Vec<_> = points
+                .into_iter()
+                .filter(|point| point.id.as_ref().is_some_and(|id| existing.contains(id)))
+                .collect();
+            if !existing_points.is_empty() {
+                qdrant_index::update_vectors(qdrant, collection, existing_points).await?;
+            }
+            Ok(())
+        }
+    }
+}
 pub async fn worker(
     pool: MySqlPool,
     qdrant: Qdrant,
@@ -343,7 +393,7 @@ pub async fn worker(
         match embedder
             .initialize(device)
             .await
-            .context("loading Granite Embedding 97M R2")
+            .context("loading Harrier OSS v1 270M")
         {
             Ok(()) => break,
             Err(error) => {
@@ -395,9 +445,18 @@ async fn prune_signals(pool: MySqlPool) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn accepts_only_finite_harrier_vectors() {
+        assert!(valid_vector(&vec![0.0; DIMENSIONS]));
+        assert!(!valid_vector(&vec![0.0; 384]));
+        let mut invalid = vec![0.0; DIMENSIONS];
+        invalid[DIMENSIONS - 1] = f32::NAN;
+        assert!(!valid_vector(&invalid));
+    }
+
     #[tokio::test]
     #[ignore = "requires setup-embeddings.ps1 and a Vulkan device"]
-    async fn granite_returns_normalized_vectors() -> anyhow::Result<()> {
+    async fn harrier_returns_normalized_vectors() -> anyhow::Result<()> {
         dotenvy::from_path(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".env")).ok();
         let embedder = Embedder::new(true);
         embedder.initialize(Device::Vulkan).await?;
@@ -414,7 +473,7 @@ mod tests {
             .context("query embedding unavailable")?;
         assert_ne!(docs[0], docs[1]);
         for vector in std::iter::once(&query).chain(&docs) {
-            assert_eq!(vector.len(), 384);
+            assert_eq!(vector.len(), DIMENSIONS);
             let norm = vector.iter().map(|value| value * value).sum::<f32>();
             assert!((norm - 1.0).abs() < 1e-5);
         }

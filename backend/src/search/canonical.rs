@@ -32,7 +32,7 @@ async fn ensure(conn: &mut MySqlConnection, search: &Search) -> anyhow::Result<(
         &search.canonical,
         exists,
         true,
-        &[qdrant_index::TEXT],
+        &[],
         &[],
         &[],
     )
@@ -44,9 +44,8 @@ pub(super) async fn prepare(db: &MySqlPool, search: &Search) -> anyhow::Result<(
     let mut conn = MySqlConnection::connect_with(&db.connect_options()).await?;
     if try_lock(&mut conn).await? {
         ensure(&mut conn, search).await?;
-        let legacy_embedders = keywords::legacy_embedders(search).await?;
         loop {
-            let keywords = keywords::publish(&mut conn, search, &legacy_embedders).await?;
+            let keywords = keywords::publish(&mut conn, search).await?;
             let products = publish(&mut conn, search).await?;
             if !keywords && !products {
                 break;
@@ -82,17 +81,15 @@ async fn session(db: &MySqlPool, search: &Search, extractor: &mut Extractor) -> 
     let mut last_check = None;
     let mut last_cleanup = None;
     let mut catalog_retry_at = tokio::time::Instant::now();
-    let mut keyword_embedder_ready = !search.hybrid;
-    let mut legacy_embedders = keywords::legacy_embedders(search).await?;
-    let mut keyword_offset = 0;
-    let mut keyword_retry_at = catalog_retry_at;
     loop {
         let now = tokio::time::Instant::now();
         if last_check.is_none_or(|last| now - last >= Duration::from_secs(30)) {
             ensure(&mut conn, search).await?;
             last_check = Some(tokio::time::Instant::now());
         }
-        if last_cleanup.is_none_or(|last| now - last >= Duration::from_secs(30)) {
+        if search.meili.enabled()
+            && last_cleanup.is_none_or(|last| now - last >= Duration::from_secs(30))
+        {
             if let Err(error) = keywords::clean_queries(&mut conn, extractor, search).await {
                 tracing::warn!(error = %format_args!("{error:#}"), "search query cleanup will retry");
             }
@@ -111,40 +108,10 @@ async fn session(db: &MySqlPool, search: &Search, extractor: &mut Extractor) -> 
         } else {
             false
         };
-        let keywords_embedded =
-            keyword_embedder_ready && keywords::embed_pending(&mut conn, search).await?;
-        let keywords_changed = if keyword_embedder_ready {
-            keywords::publish(&mut conn, search, &legacy_embedders).await?
-        } else {
-            false
-        };
+        let keywords_changed = keywords::publish(&mut conn, search).await?;
         let products_changed = publish(&mut conn, search).await?;
         let embedded = search.hybrid && embed_pending(&mut conn, search).await?;
-        // Limit Meilisearch preparation to one page per worker pass, so catalog
-        // extraction and canonical inference continue while it scans the index.
-        let preparing_keywords =
-            search.hybrid && !keyword_embedder_ready && now >= keyword_retry_at;
-        if preparing_keywords {
-            match keywords::prepare_embedder(search, &mut keyword_offset).await {
-                Ok(ready) => {
-                    keyword_embedder_ready = ready;
-                    if ready {
-                        legacy_embedders.clear();
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(%error, keyword_offset, "keyword embedder preparation will retry");
-                    keyword_retry_at = tokio::time::Instant::now() + Duration::from_secs(5);
-                }
-            }
-        }
-        if !(catalog_changed
-            || preparing_keywords
-            || embedded
-            || keywords_embedded
-            || keywords_changed
-            || products_changed)
-        {
+        if !(catalog_changed || embedded || keywords_changed || products_changed) {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }

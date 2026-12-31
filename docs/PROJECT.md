@@ -38,14 +38,14 @@ flowchart TB
     API -->|Submitted search and recommendations| Qdrant[("Qdrant")]
     API -.->|Query embedding when enabled| Models
     DB -->|Durable outbox| Worker["Background workers"]
-    Models["GLiNER 2.5 INT8 and Granite Embedding 97M R2 (in-process)"] -->|Extracted text and embeddings| Worker
+    Models["GLiNER 2.5 INT8 and Harrier OSS v1 270M (in-process)"] -->|Extracted text and embeddings| Worker
     Worker -->|Keyword phrases, aliases, and shop names| Meili
     Worker -->|Listing, shop, and canonical projections| Qdrant
 ```
 
 ![Rust](assets/system-flow/rust.svg) ![Axum](assets/system-flow/axum.svg) ![MariaDB](assets/system-flow/mariadb.svg) ![Meilisearch](assets/system-flow/meilisearch.svg) ![Qdrant](assets/system-flow/qdrant.svg)
 
-- **While typing**, Meilisearch suggests short keyword phrases, aliases, and shop names. Prefix and typo-tolerant matches come first. With semantic search enabled, a multiword query can fall back to Granite Embedding 97M R2 similarity when lexical keyword matching finds nothing.
+- **While typing**, Meilisearch suggests short keyword phrases, aliases, and shop names. Prefix and typo-tolerant matches come first. With semantic search enabled, a multiword query can fall back to Harrier OSS similarity when lexical keyword matching finds nothing.
 - **On Enter**, Qdrant searches shops and tries canonical product groups first for products. A canonical group represents a product that may be sold by several merchants. MariaDB checks which listings in the group are visible and whether their variants match the query. When that path yields no eligible product results, the backend searches the Qdrant listing index directly.
 - **When the catalog changes**, MariaDB queues work in the same transaction as the change. Background workers refresh the secondary indexes and acknowledge outbox work after the destination confirms the write. Indexes can be rebuilt from the catalog and stored embeddings. [Search routing and outbox worker](../backend/src/search.rs)
 
@@ -53,10 +53,10 @@ flowchart TB
 
 | Task                           | Model                                                                            | How it is used                                                                                                                                                                                                                                                                                                                                                                                                            |
 | ------------------------------ | -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Vector embeddings              | [Granite Embedding 97M Multilingual R2](https://huggingface.co/ibm-granite/granite-embedding-97m-multilingual-r2) | Uses the Q8_0 GGUF (ModernBERT, 12 layers, CLS pooling) with 384-dimensional L2-normalized vectors for recommendations, canonical search, and keyword fallback. It runs through llama.cpp with all layers on Vulkan.                                                                                                                                    |
+| Vector embeddings              | [Harrier OSS v1 270M](https://huggingface.co/mykor/harrier-oss-v1-270m-GGUF) | Uses the Q8_0 GGUF with 640-dimensional L2-normalized vectors and last-token pooling for recommendations, canonical search, and keyword fallback. Rust calls llama.cpp directly and offloads every model layer to Vulkan. |
 | Named entity recognition (NER) | [Fastino GLiNER 2.5 multi-v1](https://huggingface.co/fastino/gliner2.5-multi-v1) | Helps extract product names and attributes from catalog text and submitted queries. The backend validates the extracted text and groups listings by the normalized product name, brand, and category. The Windows local path uses a pinned [INT8 OpenVINO encoder](https://huggingface.co/alanfzc/gliner2.5-multi-v1-int8-ov) and the [DanKau ONNX boundary head](https://huggingface.co/DanKau/gliner2.5-multi-v1-onnx). |
 
-In the Windows x64 local setup, one `cargo run --release --locked` starts Axum and its background workers. Both models run inside the Axum process. Granite uses the pinned llama.cpp DLLs with full Vulkan offload. GLiNER uses OpenVINO on Intel Arc for its INT8 encoder and ONNX Runtime on the CPU for the boundary head. [Embedding runtime](../backend/src/embeddings.rs) · [GLiNER runtime](../backend/src/search/gliner.rs)
+In the Windows x64 local setup, one `cargo run --release --locked` starts Axum and its background workers. Both models run inside the Axum process. Harrier uses the pinned llama.cpp DLLs with full Vulkan offload. GLiNER uses OpenVINO on Intel Arc for its INT8 encoder and ONNX Runtime on the CPU for the boundary head. [Embedding runtime](../backend/src/embeddings.rs) · [GLiNER runtime](../backend/src/search/gliner.rs)
 
 ### Set up both models on Windows
 
@@ -67,21 +67,19 @@ Extract the pinned Prism build `prism-b12232-f702476` for Windows x64 and Vulkan
 .\setup-embeddings.ps1 -LlamaDir 'C:/llama-prism-b12232-f702476-bin-win-vulkan-x64'
 ```
 
-Set `GRANITE_LLAMA_DIR` in `backend/.env` to that same directory. Keep `EMBEDDINGS_DEVICE=vulkan` for GPU inference and set `SEARCH_GLINER_MODE=local` to select the in-process extractor. Enable `SEMANTIC_SEARCH_ENABLED=true` for semantic search and `RECOMMENDATIONS_ENABLED=true` for personalized recommendations. Run the backend from the same directory.
+Set `HARRIER_LLAMA_DIR` and `HARRIER_MODEL_PATH` in `backend/.env` to the paths printed by the setup script. Keep `EMBEDDINGS_DEVICE=vulkan` for full GPU offload and set `SEARCH_GLINER_MODE=local` to select the in-process extractor. Enable `SEMANTIC_SEARCH_ENABLED=true` for semantic search and `RECOMMENDATIONS_ENABLED=true` for personalized recommendations. Run the backend from the same directory.
 
 ```powershell
 cargo run --release --locked
 ```
 
-The embedding worker loads Granite during startup when either feature is enabled and logs `local text embedder ready`. GLiNER loads on its first extraction job and logs `INT8 GLiNER encoder and CPU boundary ready`.
+The embedding worker loads Harrier during startup when either feature is enabled and logs `Harrier embedding runtime ready`. Product inference uses batches of 32 and a 256-token cap, matching the Rust Vulkan benchmark in `reports/harrier-oss-v1-270m-q8_0-20261229`.
 
-### Upgrade an existing E5 catalog
+### Rebuild search data
 
-Start the backend with `EMBEDDINGS_DEVICE=vulkan`. To move an existing catalog to Granite, run `cargo run --release --locked -- --migrate-granite` from `backend/`. It requeues listing, canonical, and keyword rows for the `granite_embedding_97m_r2_384_v1` model and removes the previous E5 and EmbeddingGemma named vectors from both Qdrant listing and canonical collections. The running backend worker then fills Granite vectors in the background at roughly 200+ products per second, and a later `--backfill-embeddings` pass can republish compressed listing vectors from MariaDB.
+For a fresh Qdrant search rebuild, stop the backend, clear the search collections, then run `cargo run --release --locked -- --prepare-search` from `backend/`. This recreates the current Harrier collection schema and queues current catalog records for indexing. Start the backend afterward with `SEMANTIC_SEARCH_ENABLED=true` and/or `RECOMMENDATIONS_ENABLED=true` so the Harrier worker can populate vectors.
 
-The workers generate Gemma embeddings for new listings and queue active E5 listings in batches after processing the listing jobs that are already due. With semantic search enabled, the workers also migrate canonical product and keyword embeddings. Listing and canonical vectors are written to Qdrant; MariaDB retains temporary Zstandard-compressed listing and canonical vectors until the migration backfill completes, while keyword embeddings remain in MariaDB for Meilisearch.
-
-Qdrant uses the named vector `granite_embedding_97m_r2_384_v1` for Granite queries. The listing worker promotes rows from previous models when the live queue is drained, and the canonical and keyword workers re-embed rows whose model tag differs. Meilisearch continues to serve lexical autocomplete while its Granite embedder is prepared. GLiNER keeps the existing extraction fingerprints and handles new and pending jobs as they reach the worker.
+Qdrant stores the Harrier original vector as `turbo16` and uses a pinned TurboQuant 2-bit copy for candidate selection, with by-shard rescoring against the original vector. HNSW uses cold storage and `inline_storage: false`.
 
 ### Use a separate extraction worker
 
@@ -107,11 +105,12 @@ Copy the [example environment file](../backend/.env.example) to `backend/.env` f
 | `JWT_SECRET`                                      | Required                                                 | Use a randomly generated secret of at least 32 bytes for browser sessions.                                                                                        |
 | `QDRANT_GRPC_URL`, `QDRANT_API_KEY`               | `http://127.0.0.1:6334`, optional                        | Qdrant endpoint and key when authentication is enabled.                                                                                                           |
 | `MEILI_URL`, `MEILI_KEY`                          | `http://127.0.0.1:7700`, optional                        | Meilisearch endpoint and key when authentication is enabled. The backend key needs search, index creation, settings, document writes and deletes, and task reads. |
+| `MEILI_ENABLE` (`MEILI_ENABLED` also supported)   | `true`                                                   | Disables Meilisearch index checks, keyword publishing, and query cleanup when set to `false`; Qdrant indexing continues.                                           |
 | `SEARCH_NAMESPACE`                                | `tosca_market`                                           | Prefix for search indexes and collections. Use a distinct namespace per catalog and the same one for replicas of that catalog.                                    |
-| `RECOMMENDATIONS_ENABLED`                         | `false`                                                  | Enables personalized recommendations and initializes Granite Embedding 97M R2 for listing embeddings.                                                                     |
-| `SEMANTIC_SEARCH_ENABLED`                         | `false`                                                  | Enables semantic fallback and background Granite Embedding 97M R2 work for canonical products and autocomplete phrases.                                                   |
-| `EMBEDDINGS_DEVICE`                               | `vulkan`                                                 | Granite execution device. Also accepts `cpu`.                                                                                                              |
-| `GRANITE_LLAMA_DIR`, `GRANITE_MODEL_PATH`         | optional, `backend/embedding-assets/granite-q8.gguf`    | Pinned Prism Vulkan DLL directory and optional Granite Q8_0 model path.                                                                                           |
+| `RECOMMENDATIONS_ENABLED`                         | `false`                                                  | Enables personalized recommendations and initializes Harrier OSS v1 270M for listing embeddings.                                                                       |
+| `SEMANTIC_SEARCH_ENABLED`                         | `false`                                                  | Enables semantic fallback and background Harrier embedding work for canonical products and autocomplete phrases.                                                       |
+| `EMBEDDINGS_DEVICE`                               | `vulkan`                                                 | Harrier requires Vulkan for full GPU offload.                                                                                                             |
+| `HARRIER_LLAMA_DIR`, `HARRIER_MODEL_PATH`         | optional, `backend/embedding-assets/harrier-q8.gguf`    | Rust-benchmarked Prism Vulkan DLL directory and Harrier OSS Q8_0 model path.                    |
 | `SEARCH_GLINER_MODE`                              | `local` on Windows x64, `http` elsewhere                 | Selects the in-process OpenVINO extractor or the separate HTTP worker.                                                                                            |
 | `GLINER_ASSET_DIR`                                | `backend/gliner-assets`                                  | Optional asset directory for the local GLiNER model and runtime.                                                                                                  |
 | `SEARCH_GLINER_URL`, `SEARCH_GLINER_FALLBACK_URL` | `http://127.0.0.1:11439`, optional                       | Primary and optional fallback endpoints for HTTP extraction.                                                                                                      |
@@ -143,19 +142,19 @@ storage:
 
 Run this from a directory where Qdrant can persist its data. [Qdrant dashboard](http://127.0.0.1:6333/dashboard), [Qdrant configuration reference](https://qdrant.tech/documentation/ops-configuration/configuration/)
 
-The backend creates the listing and canonical collections or adds the named vector `granite_embedding_97m_r2_384_v1` to the existing collections.
+The backend creates the listing and canonical collections or adds the named vector `harrier_oss_v1_270m_640_v1` to the existing collections.
 
 | Setting                      | Value                               | Why it matters                                                                                           |
 | ---------------------------- | ----------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| Vector size and distance     | 384 dimensions, cosine              | Matches the Granite Embedding 97M R2 output and its similarity metric.                                   |
-| Datatype                     | `turbo8`                            | Stores original vectors in an 8-bit representation on disk, about one-quarter of float32 vector storage. |
+| Vector size and distance     | 640 dimensions, cosine              | Matches the Harrier OSS v1 270M output and its similarity metric.                                        |
+| Datatype                     | `turbo16`                           | Stores the original vectors in Qdrant's 16-bit Turbo representation for rescoring.                      |
 | Vector and HNSW memory tiers | `cold`                              | Disk-backed storage allows the working set to warm as queries read it.                                   |
-| HNSW inline storage          | `true`                              | Keeps vector payloads with the HNSW graph for disk-backed rescoring.                                     |
+| HNSW inline storage          | `false`                             | Keeps original vector storage separate from the HNSW graph to reduce graph disk usage.                   |
 | Rescoring                    | `by_shard` with `oversampling: 3.0` | Reranks quantized candidates against the original vectors.                                               |
-| Quantization                 | TurboQuant `bits1`, memory `cold`   | Uses a compact 1-bit quantized representation for candidate selection.                                   |
+| Quantization                 | TurboQuant `bits2`, memory `pinned` | Keeps the 2-bit candidate-selection vectors resident in RAM for fast approximate search.                |
 | HNSW indexing                | algorithm `auto`, effort `medium`   | Enables PiPNN for large fresh segments with balanced build effort.                                       |
 
-The backend applies the memory settings to its existing collections and checks that they already use the required datatype. The server YAML sets the listener and storage path. The backend source owns the collection schema. Payload indexes also contribute to RAM, and rebuilding segments can temporarily raise memory use. Inspect the dashboard’s **Memory** tab after optimization finishes when comparing steady-state usage. [Collection setup](../backend/src/search/qdrant_index.rs), [Turbo8](https://qdrant.tech/documentation/manage-data/vectors/#turbo8), [Memory tiers](https://qdrant.tech/documentation/ops-configuration/memory-tiers/), [Monitoring memory](https://qdrant.tech/documentation/ops-monitoring/memory-usage/)
+The backend applies the memory settings to its existing collections and checks that they already use the required datatype. The server YAML sets the listener and storage path. The backend source owns the collection schema. Payload indexes also contribute to RAM, and rebuilding segments can temporarily raise disk use. Inspect the dashboard's **Memory** tab after optimization finishes when comparing steady-state usage. [Collection setup](../backend/src/search/qdrant_index.rs), [Vector datatypes](https://qdrant.tech/documentation/manage-data/vectors/), [Memory tiers](https://qdrant.tech/documentation/ops-configuration/memory-tiers/), [Monitoring memory](https://qdrant.tech/documentation/ops-monitoring/memory-usage/)
 
 ## Local development options
 

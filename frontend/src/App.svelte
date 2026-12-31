@@ -34,7 +34,7 @@
   let searchMoreError = $state('');
   let correctedQuery = $state('');
   const pager = new CursorPager<Row & {id:number}, number | string>();
-  let sort = $state<'for-you' | 'newest' | 'oldest'>(storefrontHome ? 'for-you' : 'newest');
+  let sort = $state<'for-you' | 'default'>(storefrontHome ? 'for-you' : 'default');
   let hasForYou = $state(storefrontHome);
   let busy=$state(browse), error=$state(''), authNotice=$state(''), signOutPending=$state(false), signOutError=$state('');
   const prefix = portal==='customer'?'':'/'+portal;
@@ -57,18 +57,18 @@
           const result = await fetchPage(typeof cursor === 'string' ? cursor : null, signal);
           if (!result.enabled && !signal.aborted && revision === catalogRevision) {
             hasForYou = false;
-            sort = 'newest';
+            sort = 'default';
             void load();
           }
           return result;
         });
         if (revision === catalogRevision && pager.error) {
-          sort = 'newest';
+          sort = 'default';
           await load();
         }
         return;
       }
-      const filters={category,sort,shop:page==='shop'?parts[1]:null};
+      const filters={category,shop:page==='shop'?parts[1]:null};
       await pager.reset((cursor, signal)=>cachedPublicApi('/products'+params({...filters,cursor}), signal));
       return;
     }
@@ -97,14 +97,6 @@
       searchCursor=result.cursor ?? null;
     }catch(e){if(!lifetime.signal.aborted&&revision===catalogRevision)searchMoreError=message(e);}
     finally{if(revision===catalogRevision)searchLoadingMore=false;}
-  }
-
-  function selectSort(event: Event & { currentTarget: HTMLSelectElement }) {
-    const selected = event.currentTarget.value;
-    if (selected === 'for-you' || selected === 'newest' || selected === 'oldest') {
-      sort = selected;
-      void load();
-    }
   }
 
   function restoreStorefront(event: PageTransitionEvent) {
@@ -210,16 +202,8 @@
       <div class="service-strip"><span><Store size={18}/> Shop independent</span><span><Package size={18}/> Delivery from every shop</span><span><Truck size={18}/> Track your orders</span></div>
     {/if}
     <section id="catalog" class="catalog">
-      <div class="section-head"><div><h2>{page==='search'?'Search results':shopTitle||category||'Explore products'}</h2>{#if page==='search'}<p>Results for “{search.get('q') ?? ''}”</p>{:else if storefrontHome && sort === 'newest'}<p>Latest finds from across the marketplace.</p>{/if}</div>
-        {#if page !== 'search' && (!storefrontHome || hasForYou)}
-          <label class="sort">Sort by
-            <select aria-label="Sort products" value={sort} onchange={selectSort}>
-              {#if hasForYou}<option value="for-you">For you</option>{/if}
-              <option value="newest">Newest</option>
-              {#if !storefrontHome}<option value="oldest">Oldest</option>{/if}
-            </select>
-          </label>
-        {/if}
+      <div class="section-head"><div><h2>{page==='search'?'Search results':shopTitle||category||'Explore products'}</h2>{#if page==='search'}<p>Results for “{search.get('q') ?? ''}”</p>{/if}</div>
+
       </div>
       {#if catalogError}
         <p class="error" role="alert">{catalogError} <button onclick={()=>load()}>Retry</button></p>

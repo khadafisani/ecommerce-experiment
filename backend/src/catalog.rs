@@ -61,12 +61,11 @@ pub fn page(mut items: Vec<Value>) -> Json<Value> {
     Json(json!({"items":items,"cursor":cursor}))
 }
 async fn products(State(app): State<App>, Query(f): Query<Filter>) -> Result {
-    let oldest = f.sort.as_deref() == Some("oldest");
-    let cursor = f.cursor.unwrap_or(if oldest { 0 } else { i64::MAX });
+    let offset = f.cursor.unwrap_or_default().max(0);
     let category = f.category.as_deref().filter(|name| !name.is_empty());
     let shop = f.shop.filter(|id| *id != 0);
     if let Some(category_ids) = category.and_then(broad_category_aliases) {
-        return qdrant_broad_category_page(&app, category_ids, shop, cursor, oldest).await;
+        return qdrant_broad_category_page(&app, category_ids, shop, f.cursor).await;
     }
     let index = match (shop, category) {
         (_, Some(_)) => "product_category_status_id",
@@ -75,34 +74,42 @@ async fn products(State(app): State<App>, Query(f): Query<Filter>) -> Result {
     };
     let mut query = ordered_cards(index, CARD_SELECT);
     if let Some(category) = category {
-        query
-            .push(" AND p.category_id=(SELECT id FROM taxonomy WHERE kind='category' AND name=")
-            .push_bind(category)
-            .push(")");
+        if let Some(category_ids) = broad_category_aliases(category) {
+            query.push(" AND p.category_id IN (");
+            let mut separated = query.separated(",");
+            for id in category_ids {
+                separated.push_bind(*id);
+            }
+            separated.push_unseparated(")");
+        } else {
+            query
+                .push(" AND p.category_id=(SELECT id FROM taxonomy WHERE kind='category' AND name=")
+                .push_bind(category)
+                .push(")");
+        }
     }
     if let Some(shop) = shop {
         query.push(" AND p.shop_id=").push_bind(shop);
     }
-    let (cursor_sql, sort_sql) = if oldest {
-        (" AND p.id>", " ORDER BY p.id ASC LIMIT 21")
+    query
+        .push(" ORDER BY p.name LIMIT 21 OFFSET ")
+        .push_bind(offset);
+    let mut items = decode_rows(query.build_query_scalar().fetch_all(&app.db).await?)?;
+    let cursor = if items.len() > 20 {
+        items.pop();
+        Some(offset + 20)
     } else {
-        (" AND p.id<", " ORDER BY p.id DESC LIMIT 21")
+        None
     };
-    query.push(cursor_sql).push_bind(cursor).push(sort_sql);
-    let values = query.build_query_scalar().fetch_all(&app.db).await?;
-    Ok(page(decode_rows(values)?))
+    Ok(Json(json!({"items":items,"cursor":cursor})))
 }
-
 async fn qdrant_broad_category_page(
     app: &App,
     category_ids: &[i64],
     shop: Option<i64>,
-    cursor: i64,
-    oldest: bool,
+    cursor: Option<i64>,
 ) -> Result {
-    use qdrant_client::qdrant::{
-        Condition, Direction, Filter, OrderByBuilder, Range, ScrollPointsBuilder,
-    };
+    use qdrant_client::qdrant::{Condition, Filter, ScrollPointsBuilder};
 
     let mut conditions = vec![
         Condition::matches("category_id", category_ids.to_vec()),
@@ -111,38 +118,30 @@ async fn qdrant_broad_category_page(
     if let Some(shop_id) = shop {
         conditions.push(Condition::matches("shop_id", shop_id));
     }
-    conditions.push(Condition::range(
-        "id",
-        Range {
-            gt: oldest.then_some(cursor as f64),
-            lt: (!oldest).then_some(cursor as f64),
-            ..Default::default()
-        },
-    ));
-    let direction = if oldest {
-        Direction::Asc
-    } else {
-        Direction::Desc
-    };
-    let points = app
+    let mut request = ScrollPointsBuilder::new(&app.search.products)
+        .filter(Filter::must(conditions))
+        .limit(20)
+        .with_payload(false)
+        .with_vectors(false);
+    if let Some(cursor) = cursor {
+        request = request.offset(cursor as u64);
+    }
+    let response = app
         .search
         .qdrant
-        .scroll(
-            ScrollPointsBuilder::new(&app.search.products)
-                .filter(Filter::must(conditions))
-                .limit(21)
-                .order_by(OrderByBuilder::new("id").direction(direction as i32))
-                .with_payload(true)
-                .with_vectors(false),
-        )
+        .scroll(request)
         .await
-        .map_err(Error::internal)?
-        .result;
-    let ids: Vec<i64> = points
+        .map_err(Error::internal)?;
+    let ids: Vec<i64> = response
+        .result
         .into_iter()
         .filter_map(|point| crate::search::qdrant_index::numeric_id(point.id))
         .collect();
-    Ok(page(cards_by_ids(&app.db, &ids).await?))
+    let items = cards_by_ids(&app.db, &ids).await?;
+    let next = response
+        .next_page_offset
+        .and_then(|point| crate::search::qdrant_index::numeric_id(Some(point)));
+    Ok(Json(json!({"items":items,"cursor":next})))
 }
 
 async fn cards_by_ids(db: &MySqlPool, ids: &[i64]) -> Result<Vec<Value>> {

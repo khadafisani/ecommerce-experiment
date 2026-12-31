@@ -4,7 +4,8 @@ A record of the marketplace’s search, model, API, and product changes. Entries
 
 ## 0.3.2
 
-- Replaced EmbeddingGemma 2 with Granite Embedding 97M Multilingual R2 (Q8_0, 384-dimensional CLS embeddings) on llama.cpp with full Vulkan offload. Existing listing, canonical product, and keyword vectors migrate in the background through the --migrate-granite command.
+- Replaced Granite with Harrier OSS v1 270M Q8_0 (640-dimensional last-token embeddings) through Rust llama.cpp with full Vulkan offload. Harrier vectors migrate in the background and old Qdrant vectors remain until verified cleanup.
+- Changed Qdrant listing and canonical vectors to Turbo16 with pinned TurboQuant 2-bit rescoring, cold HNSW storage, and inline storage disabled.
 
 ## 0.3.1
 

@@ -309,7 +309,6 @@ async fn main() -> anyhow::Result<()> {
     let mut prepare_search = false;
     let mut compress_embeddings = None;
     let mut backfill_qdrant = false;
-    let mut migrate_embeddings = false;
     let mut backfill_embeddings = false;
     let (seed_test, amazon_import) = match args.as_slice() {
         [] => (false, None),
@@ -330,10 +329,6 @@ async fn main() -> anyhow::Result<()> {
             backfill_qdrant = true;
             (false, None)
         }
-        [flag] if flag == "--migrate-granite" => {
-            migrate_embeddings = true;
-            (false, None)
-        }
         [flag] if flag == "--backfill-embeddings" => {
             backfill_embeddings = true;
             (false, None)
@@ -342,7 +337,7 @@ async fn main() -> anyhow::Result<()> {
             (false, Some(amazon_import::Options::parse(rest)?))
         }
         _ => anyhow::bail!(
-            "Usage: tosca-market [--seed-test | --prepare-search | --backfill-qdrant | --migrate-granite | --backfill-embeddings | --compress-product-embeddings | --compress-canonical-embeddings | --import-amazon [--limit TOTAL]]"
+            "Usage: tosca-market [--seed-test | --prepare-search | --backfill-qdrant | --backfill-embeddings | --compress-product-embeddings | --compress-canonical-embeddings | --import-amazon [--limit TOTAL]]"
         ),
     };
     let swagger_enabled = setting("SWAGGER_ENABLED", "false")
@@ -386,16 +381,6 @@ async fn main() -> anyhow::Result<()> {
     if backfill_qdrant {
         let search = search::Search::new(false, embeddings::Embedder::new(false))?;
         return backfill::run(&db, &search.qdrant, &search.products, &search.canonical).await;
-    }
-    if migrate_embeddings {
-        let search = search::Search::new(false, embeddings::Embedder::new(false))?;
-        return backfill::migrate_embeddings(
-            &db,
-            &search.qdrant,
-            &search.products,
-            &search.canonical,
-        )
-        .await;
     }
     if backfill_embeddings {
         let search = search::Search::new(false, embeddings::Embedder::new(false))?;

@@ -12,7 +12,6 @@ use super::{DIMENSIONS, valid_vector};
 const FLOAT_BYTES: usize = size_of::<f32>();
 #[cfg(test)]
 const VECTOR_BYTES: usize = DIMENSIONS * FLOAT_BYTES;
-const LEGACY_DIMENSIONS: usize = 384;
 const COMPRESSION_LEVEL: i32 = 3;
 const BATCH_SIZE: u32 = 512;
 const PROGRESS_INTERVAL: u64 = 65_536;
@@ -21,11 +20,6 @@ pub(crate) fn compressor() -> anyhow::Result<Compressor<'static>> {
     let mut compressor = Compressor::new(COMPRESSION_LEVEL)?;
     compressor.include_checksum(true)?;
     Ok(compressor)
-}
-
-pub(crate) fn encode(compressor: &mut Compressor<'_>, vector: &[f32]) -> anyhow::Result<Vec<u8>> {
-    ensure!(valid_vector(vector), "invalid embedding");
-    encode_floats(compressor, vector)
 }
 
 fn encode_floats(compressor: &mut Compressor<'_>, vector: &[f32]) -> anyhow::Result<Vec<u8>> {
@@ -74,11 +68,13 @@ fn decode_floats(
 pub(crate) fn restore(
     decoder: &mut Decompressor<'_>,
     compressed: Option<&[u8]>,
-    legacy: Option<&Json<Vec<f32>>>,
+    inline: Option<&Json<Vec<f32>>>,
 ) -> anyhow::Result<Option<Vec<f32>>> {
     match compressed {
         Some(frame) => decode(decoder, frame).map(Some),
-        None => Ok(legacy.map(|json| json.0.clone())),
+        None => Ok(inline
+            .map(|json| json.0.clone())
+            .filter(|v| valid_vector(v))),
     }
 }
 
@@ -146,18 +142,14 @@ where
             tx.commit().await?;
             break;
         };
-        // A committed batch clears its legacy values, so the next scan can start at this key.
+        // A committed batch clears its inline values, so the next scan can start at this key.
         start = last.clone();
         let encoded: Vec<_> = rows
             .into_iter()
             .map(|(id, Json(vector))| {
-                ensure!(
-                    (vector.len() == LEGACY_DIMENSIONS || vector.len() == DIMENSIONS)
-                        && vector.iter().all(|v| v.is_finite()),
-                    "invalid legacy embedding for {table}/{id}"
-                );
+                ensure!(valid_vector(&vector), "invalid embedding for {table}/{id}");
                 let compressed = encode_floats(&mut compressor, &vector)
-                    .with_context(|| format!("converting the legacy embedding {table}/{id}"))?;
+                    .with_context(|| format!("compressing the embedding {table}/{id}"))?;
                 let restored = decode_floats(&mut decoder, &compressed, vector.len())
                     .with_context(|| format!("verifying the converted embedding {table}/{id}"))?;
                 ensure!(

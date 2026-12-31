@@ -86,7 +86,7 @@ function architectureDiagram() {
       ${diagramNode("MariaDB", "Catalog, stock, and outbox")}
       ${diagramNode("Meilisearch", "Autocomplete")}
       ${diagramNode("Qdrant", "Search and recommendations")}
-      ${diagramNode("In-process models", "GLiNER 2.5 INT8 and Granite Embedding 97M R2")}
+      ${diagramNode("In-process models", "GLiNER 2.5 INT8 and Harrier OSS v1 270M")}
     </div>
     <p class="diagram-connector diagram-background">↓ Background updates from the outbox</p>
     ${diagramNode("Background workers", "MariaDB outbox → models → Meilisearch and Qdrant")}

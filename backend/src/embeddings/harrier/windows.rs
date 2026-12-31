@@ -13,7 +13,7 @@ use libloading::os::windows::{
 };
 use sha2::{Digest, Sha256};
 
-use super::super::{BATCH_SIZE, DIMENSIONS, Device};
+use super::super::Device;
 
 #[allow(
     non_camel_case_types,
@@ -26,8 +26,10 @@ use super::super::{BATCH_SIZE, DIMENSIONS, Device};
 #[path = "ffi.rs"]
 mod ffi;
 
-const CONTEXT: usize = 8192;
-const MAX_TOKENS: usize = 384;
+const BATCH_SIZE: usize = 32;
+const CONTEXT: usize = 4096;
+const MAX_TOKENS: usize = 256;
+const DIMENSIONS: usize = 640;
 const DLL_FLAGS: u32 = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
 static API: Mutex<Option<Arc<Api>>> = Mutex::new(None);
 
@@ -59,7 +61,7 @@ impl Api {
                 std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
             ensure!(
                 hex::encode(Sha256::digest(bytes)) == hash,
-                "incompatible {name}; use the pinned Prism Vulkan release"
+                "incompatible {name}; use the Rust-benchmarked Prism Vulkan release"
             );
         }
         let path = CString::new(
@@ -67,7 +69,6 @@ impl Api {
                 .to_str()
                 .context("llama.cpp directory must be UTF-8")?,
         )?;
-        // Keep both DLL handles alive for the process. The GGML registry is process-wide.
         let api = unsafe {
             let ggml = Library::load_with_flags(directory.join("ggml.dll"), DLL_FLAGS)
                 .context("loading ggml.dll")?;
@@ -92,83 +93,82 @@ pub(in crate::embeddings) struct Engine {
     batch: Option<ffi::llama_batch>,
 }
 
-// The handles are owned by one engine and are never accessed concurrently. Calls
-// are serialized by Embedder's mutex, and llama.cpp owns its own device workers.
 unsafe impl Send for Engine {}
 
 impl Engine {
     pub(in crate::embeddings) fn load(device: Device) -> Result<Self> {
-        let directory = env::var_os("GRANITE_LLAMA_DIR")
-            .or_else(|| env::var_os("GEMMA_LLAMA_DIR"))
+        ensure!(
+            device == Device::Vulkan,
+            "Harrier requires EMBEDDINGS_DEVICE=vulkan for full GPU offload"
+        );
+        let directory = env::var_os("HARRIER_LLAMA_DIR")
             .map(PathBuf::from)
-            .context("set GRANITE_LLAMA_DIR to the pinned Prism llama.cpp Vulkan release")?;
+            .context("set HARRIER_LLAMA_DIR to the Rust-benchmarked llama.cpp Vulkan release")?;
         let directory = std::path::absolute(directory)?;
-        let path = env::var_os("GRANITE_MODEL_PATH")
+        let path = env::var_os("HARRIER_MODEL_PATH")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("embedding-assets/granite-q8.gguf")
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("embedding-assets/harrier-q8.gguf")
             });
-        let path = CString::new(path.to_str().context("Granite model path must be UTF-8")?)?;
+        let path = CString::new(path.to_str().context("Harrier model path must be UTF-8")?)?;
         let api = Api::load(&directory)?;
-        // Every by-value C struct here comes from the same release as the runtime DLLs.
         unsafe {
             let mut params = api.llama.llama_model_default_params();
             let mut devices = [ptr::null_mut(); 2];
-            if device == Device::Vulkan {
-                let lookup =
-                    api.ggml
-                        .get::<unsafe extern "C" fn(*const c_char) -> ffi::ggml_backend_dev_t>(
-                            b"ggml_backend_dev_by_name",
-                        )?;
-                devices[0] = lookup(c"Vulkan0".as_ptr());
-                ensure!(!devices[0].is_null(), "llama.cpp Vulkan0 is unavailable");
-                params.n_gpu_layers = 99;
-            } else {
-                params.n_gpu_layers = 0;
-            }
+            let lookup = api
+                .ggml
+                .get::<unsafe extern "C" fn(*const c_char) -> ffi::ggml_backend_dev_t>(
+                    b"ggml_backend_dev_by_name",
+                )?;
+            devices[0] = lookup(c"Vulkan0".as_ptr());
+            ensure!(!devices[0].is_null(), "llama.cpp Vulkan0 is unavailable");
+            params.n_gpu_layers = 99;
             params.devices = devices.as_mut_ptr();
             let model = NonNull::new(api.llama.llama_model_load_from_file(path.as_ptr(), params))
-                .context("loading the Granite Q8_0 GGUF")?;
-            let mut engine = Self {
-                api,
-                model,
-                context: None,
-                batch: None,
-            };
-            let llama = &engine.api.llama;
+                .context("loading the Harrier OSS Q8_0 GGUF")?;
             ensure!(
-                llama.llama_model_n_embd_out(model.as_ptr()) == DIMENSIONS as i32,
-                "expected the 384d Granite embedding"
+                api.llama.llama_model_n_embd_out(model.as_ptr()) == DIMENSIONS as i32,
+                "expected the 640-dimensional Harrier embedding"
             );
-            let mut config = llama.llama_context_default_params();
+            let mut config = api.llama.llama_context_default_params();
             config.n_ctx = CONTEXT as u32;
             config.n_batch = CONTEXT as u32;
             config.n_ubatch = CONTEXT as u32;
             config.n_seq_max = BATCH_SIZE as u32;
             config.embeddings = true;
             config.kv_unified = true;
-            config.pooling_type = ffi::llama_pooling_type_LLAMA_POOLING_TYPE_CLS;
+            config.pooling_type = ffi::llama_pooling_type_LLAMA_POOLING_TYPE_LAST;
             config.type_k = ffi::ggml_type_GGML_TYPE_F32;
             config.type_v = ffi::ggml_type_GGML_TYPE_F32;
-            engine.context = Some(
-                NonNull::new(llama.llama_init_from_model(model.as_ptr(), config))
-                    .context("creating the Granite inference context")?,
+            let context = NonNull::new(api.llama.llama_init_from_model(model.as_ptr(), config))
+                .context("creating the Harrier inference context")?;
+            let batch = api
+                .llama
+                .llama_batch_init(CONTEXT as i32, 0, BATCH_SIZE as i32);
+            tracing::info!(
+                device = ?device,
+                batch_size = BATCH_SIZE,
+                dimensions = DIMENSIONS,
+                "Harrier embedding runtime ready"
             );
-            engine.batch = Some(llama.llama_batch_init(CONTEXT as i32, 0, BATCH_SIZE as i32));
-            Ok(engine)
+            Ok(Self {
+                api,
+                model,
+                context: Some(context),
+                batch: Some(batch),
+            })
         }
     }
+
     pub(in crate::embeddings) fn embed(&mut self, inputs: &[String]) -> Result<Vec<Vec<f32>>> {
         ensure!(
             !inputs.is_empty() && inputs.len() <= BATCH_SIZE,
-            "invalid Granite batch size"
+            "invalid Harrier batch size"
         );
         let model = self.model.as_ptr();
-        let context = self.context.context("missing Granite context")?.as_ptr();
-        let batch = self.batch.as_mut().context("missing Granite batch")?;
+        let context = self.context.context("missing Harrier context")?.as_ptr();
+        let batch = self.batch.as_mut().context("missing Harrier batch")?;
         let llama = &self.api.llama;
-        // Every batch slot owns storage for one sequence ID. Each position below
-        // is at most MAX_TOKENS * BATCH_SIZE, which fits the allocated batch.
         unsafe {
             batch.n_tokens = 0;
             let memory = llama.llama_get_memory(context);
@@ -190,13 +190,17 @@ impl Engine {
                 );
                 ensure!(
                     count > 0 && count as usize <= tokens.len(),
-                    "Granite tokenization failed"
+                    "Harrier tokenization failed"
                 );
                 tokens.truncate(count as usize);
                 if tokens.len() > MAX_TOKENS {
                     tokens[MAX_TOKENS - 1] = tokens[tokens.len() - 1];
                     tokens.truncate(MAX_TOKENS);
                 }
+                ensure!(
+                    batch.n_tokens as usize + tokens.len() <= CONTEXT,
+                    "Harrier batch exceeds the configured context"
+                );
                 for (position, token) in tokens.into_iter().enumerate() {
                     let index = batch.n_tokens as usize;
                     *batch.token.add(index) = token;
@@ -207,12 +211,12 @@ impl Engine {
                     batch.n_tokens += 1;
                 }
             }
-            let result = llama.llama_encode(context, *batch);
-            ensure!(result == 0, "Granite inference failed ({result})");
+            let result = llama.llama_decode(context, *batch);
+            ensure!(result == 0, "Harrier inference failed ({result})");
             (0..inputs.len())
                 .map(|sequence| {
                     let embedding = llama.llama_get_embeddings_seq(context, sequence as i32);
-                    ensure!(!embedding.is_null(), "missing Granite embedding");
+                    ensure!(!embedding.is_null(), "missing Harrier pooled embedding");
                     let values = slice::from_raw_parts(embedding, DIMENSIONS);
                     let norm = values
                         .iter()
@@ -221,7 +225,7 @@ impl Engine {
                         .sqrt();
                     ensure!(
                         norm.is_finite() && norm > 0.0,
-                        "invalid Granite embedding norm"
+                        "invalid Harrier embedding norm"
                     );
                     Ok(values
                         .iter()

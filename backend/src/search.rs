@@ -198,7 +198,9 @@ pub async fn query(State(app): State<App>, Query(options): Query<SearchQuery>) -
     }
     let cursor = parse_search_cursor(options.cursor.as_deref())?;
 
-    if let Ok(permit) = Arc::clone(&search.query_logging).try_acquire_owned() {
+    if search.meili.enabled()
+        && let Ok(permit) = Arc::clone(&search.query_logging).try_acquire_owned()
+    {
         let db = app.db.clone();
         let submitted = q.to_owned();
         tokio::spawn(async move {
@@ -506,14 +508,20 @@ impl Search {
             let correction = keywords::correction(self, query).await;
             let term = correction.as_deref().unwrap_or(query);
             let ids = self
-                .lexical_ids(&self.products, "name", term, limit + 1, true)
+                .lexical_ids(&self.products, qdrant_index::TEXT, term, limit + 1, true)
                 .await?;
             if ids.is_empty()
                 && correction.is_none()
                 && let Some(corrected) = keywords::spelling_hint(self, query, query).await
             {
                 return self
-                    .lexical_ids(&self.products, "name", &corrected, limit + 1, true)
+                    .lexical_ids(
+                        &self.products,
+                        qdrant_index::TEXT,
+                        &corrected,
+                        limit + 1,
+                        true,
+                    )
                     .await;
             }
             Ok(ids)
@@ -577,15 +585,11 @@ async fn ensure_indexes(search: &Search, conn: &mut MySqlConnection) -> anyhow::
                 .configure(&search.shop_suggestions, &shop_settings)
                 .await?;
         }
-        let text_fields: &[&str] = if product {
-            &["name", qdrant_index::TEXT]
-        } else {
-            &["name"]
-        };
+        let text_fields: &[&str] = if product { &[qdrant_index::TEXT] } else { &[] };
         let integer_fields: &[&str] = if product {
-            &["id", "category_id", "shop_id"]
+            &["category_id", "shop_id"]
         } else {
-            &["id"]
+            &[]
         };
         qdrant_index::ensure(
             &search.qdrant,
@@ -641,6 +645,7 @@ async fn publish_batch(
                 document[qdrant_index::TEXT] = json!(fields.join(" "));
                 if let Some(payload) = document.as_object_mut() {
                     payload.remove("brand");
+                    payload.remove("name");
                 }
                 if document["is_available"].as_bool() == Some(true) {
                     active.push(job.entity_id);
@@ -657,9 +662,6 @@ async fn publish_batch(
         }
     }
     if product {
-        if !active.is_empty() {
-            embeddings::enqueue(conn, &active).await?;
-        }
         let ids: Vec<_> = jobs.iter().map(|job| job.entity_id).collect();
         sqlx::query(
             "INSERT INTO search_catalog_jobs (product_id)
@@ -669,6 +671,11 @@ async fn publish_batch(
         ).bind(json!(ids).to_string()).execute(&mut *conn).await?;
     }
     qdrant_index::publish_payloads(&search.qdrant, collection, points, removed).await?;
+    // Publish the listing point before making its embedding eligible. The embedding worker has
+    // a separate lock and can otherwise observe the queue row before Qdrant has the point.
+    if product && !active.is_empty() {
+        embeddings::enqueue(conn, &active).await?;
+    }
     if !product {
         search
             .meili
@@ -786,7 +793,7 @@ async fn session(app: &App) -> anyhow::Result<()> {
 pub async fn index_worker(app: App) {
     loop {
         if let Err(error) = session(&app).await {
-            tracing::warn!(%error, "search sync paused; queued changes will be retried");
+            tracing::warn!(error = %format_args!("{error:#}"), "search sync paused; queued changes will be retried");
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }

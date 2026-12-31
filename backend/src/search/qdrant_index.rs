@@ -4,18 +4,19 @@ use anyhow::Context;
 use qdrant_client::{
     Payload, Qdrant,
     qdrant::{
-        CollectionInfo, Condition, CreateCollectionBuilder, CreateFieldIndexCollectionBuilder,
-        CreateVectorNameRequestBuilder, Datatype, DeletePointsBuilder,
-        DeleteVectorNameRequestBuilder, DenseVectorCreationConfigBuilder, Distance, FieldType,
-        Filter, Fusion, HnswConfigDiffBuilder, IndexingAlgorithm, IndexingEffort,
-        Memory::{self, Cold},
-        PointId, PointStruct, PointVectors, PointsIdsList, PointsSelector, PointsUpdateOperation,
-        PrefetchQueryBuilder, QuantizationSearchParamsBuilder, Query, QueryPointsBuilder,
-        RescoringStrategy, ScoredPoint, SearchParams, SearchParamsBuilder, TextIndexParams,
-        TextQuery, TextScoringParams, TextScoringType, TokenizerType, TurboQuantBitSize,
-        TurboQuantizationBuilder, UpdateBatchPointsBuilder, UpdateCollectionBuilder, UpdateMode,
-        UpdatePointVectorsBuilder, VectorParamsBuilder, VectorParamsDiffBuilder,
-        VectorParamsDiffMap, VectorsConfigBuilder,
+        BoolIndexParams, CollectionInfo, Condition, CreateCollectionBuilder,
+        CreateFieldIndexCollectionBuilder, CreateVectorNameRequestBuilder, Datatype,
+        DeletePointsBuilder, DenseVectorCreationConfigBuilder, Distance, FieldType, Filter, Fusion,
+        HnswConfigDiffBuilder, IdTrackerParams, IndexingAlgorithm, IndexingEffort,
+        IntegerIndexParams,
+        Memory::{self, Pinned},
+        OptimizersConfigDiffBuilder, PayloadStorageParams, PointId, PointStruct, PointVectors,
+        PointsIdsList, PointsSelector, PointsUpdateOperation, PrefetchQueryBuilder,
+        QuantizationSearchParamsBuilder, Query, QueryPointsBuilder, RescoringStrategy, ScoredPoint,
+        SearchParams, SearchParamsBuilder, TextIndexParams, TextQuery, TextScoringParams,
+        TextScoringType, TokenizerType, TurboQuantBitSize, TurboQuantizationBuilder,
+        UpdateBatchPointsBuilder, UpdateCollectionBuilder, UpdateMode, UpdatePointVectorsBuilder,
+        VectorParamsBuilder, VectorParamsDiffBuilder, VectorParamsDiffMap, VectorsConfigBuilder,
         point_id::PointIdOptions,
         points_selector::PointsSelectorOneOf,
         points_update_operation::{Operation, OverwritePayload, PointStructList},
@@ -74,14 +75,21 @@ pub(super) async fn ensure(
             config.add_named_vector_params(
                 embeddings::MODEL,
                 VectorParamsBuilder::new(embeddings::DIMENSIONS as u64, Distance::Cosine)
-                    .datatype(Datatype::Turbo8)
+                    .datatype(Datatype::Turbo16)
                     .memory(VECTOR_MEMORY),
             );
             request = request
                 .vectors_config(config)
                 .hnsw_config(hnsw_config())
+                .optimizers_config(optimizers_config())
                 .quantization_config(turbo_quantization())
-                .rescoring_strategy(RescoringStrategy::RescoringByShard);
+                .rescoring_strategy(RescoringStrategy::RescoringByShard)
+                .payload(PayloadStorageParams {
+                    memory: Some(Memory::Cold as i32),
+                })
+                .id_tracker(IdTrackerParams {
+                    memory: Some(Memory::Cold as i32),
+                });
         }
         client.create_collection(request).await?;
     }
@@ -99,7 +107,7 @@ pub(super) async fn ensure(
                     embeddings::DIMENSIONS as u64,
                     Distance::Cosine,
                 )
-                .datatype(Datatype::Turbo8),
+                .datatype(Datatype::Turbo16),
             )
             .wait(true);
             client.create_vector_name(request).await?;
@@ -113,8 +121,19 @@ pub(super) async fn ensure(
             ensure_embedding_storage(client, collection, &info).await?;
         }
     }
-    for field in ["shop", "category", "lowest_price", "stock_price"] {
-        if info.payload_schema.contains_key(field) {
+    for field in [
+        "shop",
+        "category",
+        "lowest_price",
+        "stock_price",
+        "name",
+        TEXT,
+    ] {
+        if !text_fields.contains(&field)
+            && !integer_fields.contains(&field)
+            && !boolean_fields.contains(&field)
+            && info.payload_schema.contains_key(field)
+        {
             client
                 .delete_field_index(
                     qdrant_client::qdrant::DeleteFieldIndexCollectionBuilder::new(
@@ -126,11 +145,28 @@ pub(super) async fn ensure(
         }
     }
     for &field in text_fields {
-        if info.payload_schema.get(field).is_some_and(|field| field.params.as_ref()
-            .and_then(|params| params.index_params.as_ref())
-            .is_some_and(|params| matches!(params, qdrant_client::qdrant::payload_index_params::IndexParams::TextIndexParams(text) if text.scoring.is_some())))
+        if info.payload_schema.get(field).is_some_and(|field| {
+            field
+                .params
+                .as_ref()
+                .and_then(|params| params.index_params.as_ref())
+                .is_some_and(|params| {
+                    matches!(params, qdrant_client::qdrant::payload_index_params::IndexParams::TextIndexParams(text)
+                        if text.scoring.is_some() && text.memory == Some(Memory::Cached as i32))
+                })
+        })
         {
             continue;
+        }
+        if info.payload_schema.contains_key(field) {
+            client
+                .delete_field_index(
+                    qdrant_client::qdrant::DeleteFieldIndexCollectionBuilder::new(
+                        collection, field,
+                    )
+                    .wait(true),
+                )
+                .await?;
         }
         let request = CreateFieldIndexCollectionBuilder::new(collection, field, FieldType::Text)
             .field_index_params(TextIndexParams {
@@ -139,23 +175,70 @@ pub(super) async fn ensure(
                 scoring: Some(TextScoringParams {
                     r#type: TextScoringType::Bm25 as i32,
                 }),
+                memory: Some(Memory::Cached as i32),
                 ..Default::default()
             });
         create_field_index(client, request, collection, field).await?;
     }
     for &field in integer_fields {
-        if !info.payload_schema.contains_key(field) {
-            let request =
-                CreateFieldIndexCollectionBuilder::new(collection, field, FieldType::Integer);
-            create_field_index(client, request, collection, field).await?;
+        if info.payload_schema.get(field).is_some_and(|field| {
+            field
+                .params
+                .as_ref()
+                .and_then(|params| params.index_params.as_ref())
+                .is_some_and(|params| {
+                    matches!(params, qdrant_client::qdrant::payload_index_params::IndexParams::IntegerIndexParams(integer)
+                        if integer.memory == Some(Memory::Cached as i32))
+                })
+        }) {
+            continue;
         }
+        if info.payload_schema.contains_key(field) {
+            client
+                .delete_field_index(
+                    qdrant_client::qdrant::DeleteFieldIndexCollectionBuilder::new(
+                        collection, field,
+                    )
+                    .wait(true),
+                )
+                .await?;
+        }
+        let request = CreateFieldIndexCollectionBuilder::new(collection, field, FieldType::Integer)
+            .field_index_params(IntegerIndexParams {
+                memory: Some(Memory::Cached as i32),
+                ..Default::default()
+            });
+        create_field_index(client, request, collection, field).await?;
     }
     for &field in boolean_fields {
-        if !info.payload_schema.contains_key(field) {
-            let request =
-                CreateFieldIndexCollectionBuilder::new(collection, field, FieldType::Bool);
-            create_field_index(client, request, collection, field).await?;
+        if info.payload_schema.get(field).is_some_and(|field| {
+            field
+                .params
+                .as_ref()
+                .and_then(|params| params.index_params.as_ref())
+                .is_some_and(|params| {
+                    matches!(params, qdrant_client::qdrant::payload_index_params::IndexParams::BoolIndexParams(boolean)
+                        if boolean.memory == Some(Memory::Cached as i32))
+                })
+        }) {
+            continue;
         }
+        if info.payload_schema.contains_key(field) {
+            client
+                .delete_field_index(
+                    qdrant_client::qdrant::DeleteFieldIndexCollectionBuilder::new(
+                        collection, field,
+                    )
+                    .wait(true),
+                )
+                .await?;
+        }
+        let request = CreateFieldIndexCollectionBuilder::new(collection, field, FieldType::Bool)
+            .field_index_params(BoolIndexParams {
+                memory: Some(Memory::Cached as i32),
+                ..Default::default()
+            });
+        create_field_index(client, request, collection, field).await?;
     }
     Ok(())
 }
@@ -198,15 +281,21 @@ fn has_current_vector(info: &CollectionInfo) -> bool {
 fn hnsw_config() -> HnswConfigDiffBuilder {
     HnswConfigDiffBuilder::default()
         .memory(HNSW_MEMORY)
-        .inline_storage(true)
+        .inline_storage(false)
         .indexing_algorithm(IndexingAlgorithm::Auto)
         .indexing_effort(IndexingEffort::Medium)
 }
 
+fn optimizers_config() -> OptimizersConfigDiffBuilder {
+    OptimizersConfigDiffBuilder::default()
+        .default_segment_number(8)
+        .indexing_threshold(50_000)
+        .max_optimization_threads(2)
+}
 fn turbo_quantization() -> TurboQuantizationBuilder {
     TurboQuantizationBuilder::new()
-        .bits(TurboQuantBitSize::Bits1)
-        .memory(Cold)
+        .bits(TurboQuantBitSize::Bits2)
+        .memory(Pinned)
 }
 
 fn has_turbo_quantization(info: &CollectionInfo) -> bool {
@@ -216,7 +305,7 @@ fn has_turbo_quantization(info: &CollectionInfo) -> bool {
         .and_then(|config| config.quantization)
         .is_some_and(|quantization| match quantization {
             Quantization::Turboquant(turbo) => {
-                turbo.bits() == TurboQuantBitSize::Bits1 && turbo.memory() == Cold
+                turbo.bits() == TurboQuantBitSize::Bits2 && turbo.memory() == Pinned
             }
             _ => false,
         })
@@ -228,7 +317,7 @@ fn has_hnsw_config(info: &CollectionInfo) -> bool {
         .and_then(|config| config.hnsw_config.as_ref())
         .is_some_and(|hnsw| {
             hnsw.memory() == HNSW_MEMORY
-                && hnsw.inline_storage()
+                && !hnsw.inline_storage()
                 && hnsw.indexing_algorithm() == IndexingAlgorithm::Auto
                 && hnsw.indexing_effort() == IndexingEffort::Medium
         })
@@ -240,6 +329,25 @@ fn has_rescoring_strategy(info: &CollectionInfo) -> bool {
         .is_some_and(|config| config.rescoring_strategy() == RescoringStrategy::RescoringByShard)
 }
 
+fn has_optimizers_config(info: &CollectionInfo) -> bool {
+    info.config
+        .as_ref()
+        .and_then(|config| config.optimizer_config.as_ref())
+        .is_some_and(|optimizers| {
+            optimizers.default_segment_number == Some(8)
+                && optimizers.indexing_threshold == Some(50_000)
+                && optimizers
+                    .max_optimization_threads
+                    .as_ref()
+                    .and_then(|threads| threads.variant.as_ref())
+                    .is_some_and(|threads| {
+                        matches!(
+                            threads,
+                            qdrant_client::qdrant::max_optimization_threads::Variant::Value(2)
+                        )
+                    })
+        })
+}
 async fn ensure_embedding_storage(
     client: &Qdrant,
     collection: &str,
@@ -252,7 +360,7 @@ async fn ensure_embedding_storage(
         )
     })?;
     anyhow::ensure!(
-        vector.datatype() == Datatype::Turbo8
+        vector.datatype() == Datatype::Turbo16
             && vector.size == embeddings::DIMENSIONS as u64
             && vector.distance() == Distance::Cosine,
         "Qdrant collection {collection} has an incompatible {} vector",
@@ -263,6 +371,7 @@ async fn ensure_embedding_storage(
         && has_turbo_quantization(info)
         && has_hnsw_config(info)
         && has_rescoring_strategy(info)
+        && has_optimizers_config(info)
     {
         return Ok(());
     }
@@ -279,6 +388,7 @@ async fn ensure_embedding_storage(
             UpdateCollectionBuilder::new(collection)
                 .vectors_config(vectors_config_diff::Config::ParamsMap(vectors))
                 .hnsw_config(hnsw_config())
+                .optimizers_config(optimizers_config())
                 .quantization_config(turbo_quantization())
                 .rescoring_strategy(RescoringStrategy::RescoringByShard),
         )
@@ -370,17 +480,6 @@ pub(crate) async fn update_vectors(
             .update_vectors(UpdatePointVectorsBuilder::new(collection, chunk.to_vec()).wait(true))
             .await?;
     }
-    Ok(())
-}
-
-pub(crate) async fn delete_vector_name(
-    client: &Qdrant,
-    collection: &str,
-    vector_name: &str,
-) -> anyhow::Result<()> {
-    client
-        .delete_vector_name(DeleteVectorNameRequestBuilder::new(collection, vector_name).wait(true))
-        .await?;
     Ok(())
 }
 
